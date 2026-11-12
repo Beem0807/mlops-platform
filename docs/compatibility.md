@@ -114,10 +114,17 @@ the subject namespace of a cluster-scoped `ClusterRoleBinding`. The
 `OBJECTSTORECONFIG_HOST: seaweedfs.kubeflow` value above is a second hardcoded
 reference.
 
-Running KFP outside `kubeflow` is therefore possible but requires explicitly
-patching the cache-deployer binding and auditing for further literals. See
-[architecture.md](architecture.md) for the namespace layout this repository
-uses and why.
+**Decision: KFP runs in `kubeflow`.** Moving it is possible but means patching
+the cache-deployer binding and auditing for further literals on every upgrade,
+for no benefit. Staying on the documented namespace keeps it on the supported
+path.
+
+Two consequences in the EKS platform repository, both already applied:
+
+- the `mlops` AppProject permits `kubeflow` as a destination
+- the `mlops-workload` IRSA trust policy accepts `system:serviceaccount:kubeflow:*`,
+  which KFP needs because its object store resolves S3 credentials through the
+  AWS SDK default chain (finding 3) rather than from a Secret
 
 ### 5. KServe needs cert-manager, and the chart gives no way out
 
