@@ -1,0 +1,108 @@
+# Artifact bucket - shared by MLflow and Kubeflow Pipelines.
+#
+# One bucket with two prefixes rather than two buckets:
+#   mlflow/      MLflow artifacts, including registered model files
+#   kfp/         KFP pipeline run artifacts (OBJECTSTORECONFIG / pipeline root)
+#
+# They are separated by prefix because both are read by the same IRSA identity
+# and both are model-lifecycle data with the same retention needs. A second
+# bucket would add an IAM surface and a lifecycle policy to keep in sync for no
+# isolation benefit.
+#
+# Versioning is non-negotiable here: a registered model artifact is referenced
+# by a deployed InferenceService, and an overwrite without versioning is an
+# unrecoverable change to something already serving traffic.
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: Bucket
+metadata:
+  name: fraud-detection-artifacts
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    tags:
+      Workload: mlops
+      Component: artifacts
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketVersioning
+metadata:
+  name: fraud-detection-artifacts-versioning
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-artifacts
+    versioningConfiguration:
+      status: Enabled
+
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketServerSideEncryptionConfiguration
+metadata:
+  name: fraud-detection-artifacts-encryption
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-artifacts
+    rule:
+      - applyServerSideEncryptionByDefault:
+          sseAlgorithm: AES256
+        bucketKeyEnabled: true
+
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketPublicAccessBlock
+metadata:
+  name: fraud-detection-artifacts-public-access-block
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-artifacts
+    blockPublicAcls: true
+    blockPublicPolicy: true
+    ignorePublicAcls: true
+    restrictPublicBuckets: true
+
+---
+# Prediction observations written by the inference logger land under
+# observations/ as Parquet and are read by the Evidently CronJob. They expire
+# after a year; drift analysis has no use for older data and the volume grows
+# with every prediction.
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketLifecycleConfiguration
+metadata:
+  name: fraud-detection-artifacts-lifecycle
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-artifacts
+    rule:
+      - id: abort-incomplete-uploads
+        status: Enabled
+        filter:
+          - {}
+        abortIncompleteMultipartUpload:
+          - daysAfterInitiation: 7
+      - id: expire-prediction-observations
+        status: Enabled
+        filter:
+          - prefix: observations/
+        expiration:
+          - days: 365
+      # Model artifacts are never expired by rule - a registered model must
+      # outlive its training run. Only superseded versions are pruned, and
+      # slowly.
+      - id: prune-superseded-artifacts
+        status: Enabled
+        filter:
+          - {}
+        noncurrentVersionExpiration:
+          - noncurrentDays: 180

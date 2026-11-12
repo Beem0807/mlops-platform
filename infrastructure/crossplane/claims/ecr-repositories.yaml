@@ -1,0 +1,196 @@
+# ECR repositories for the three container images this platform builds.
+#
+# Three images, not one per pipeline component. The pipeline components share a
+# single image because their dependencies are compatible - scikit-learn, pandas,
+# mlflow - and one image means one build, one scan, and one digest to pin into a
+# compiled pipeline. Ingestion and monitoring are separate because their
+# dependency sets genuinely differ (boto3 and the Kubernetes client for
+# ingestion; evidently for monitoring) and they release on their own cadence.
+#
+# imageTagMutability: IMMUTABLE is the setting that makes the release process in
+# docs/pipeline-release-process.md meaningful. A compiled KFP pipeline version
+# pins an image by digest, but an immutable tag is what guarantees a rebuild
+# cannot silently change what an existing pipeline version resolves to.
+---
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: Repository
+metadata:
+  name: fraud-detection-pipeline
+  namespace: mlops-system
+  annotations:
+    crossplane.io/external-name: mlops/fraud-detection-pipeline
+spec:
+  forProvider:
+    region: ap-south-1
+    imageTagMutability: IMMUTABLE
+    imageScanningConfiguration:
+      scanOnPush: true
+    encryptionConfiguration:
+      - encryptionType: AES256
+    tags:
+      Workload: mlops
+      Component: pipeline-image
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: Repository
+metadata:
+  name: fraud-detection-ingestion
+  namespace: mlops-system
+  annotations:
+    crossplane.io/external-name: mlops/fraud-detection-ingestion
+spec:
+  forProvider:
+    region: ap-south-1
+    imageTagMutability: IMMUTABLE
+    imageScanningConfiguration:
+      scanOnPush: true
+    encryptionConfiguration:
+      - encryptionType: AES256
+    tags:
+      Workload: mlops
+      Component: ingestion-image
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: Repository
+metadata:
+  name: fraud-detection-monitoring
+  namespace: mlops-system
+  annotations:
+    crossplane.io/external-name: mlops/fraud-detection-monitoring
+spec:
+  forProvider:
+    region: ap-south-1
+    imageTagMutability: IMMUTABLE
+    imageScanningConfiguration:
+      scanOnPush: true
+    encryptionConfiguration:
+      - encryptionType: AES256
+    tags:
+      Workload: mlops
+      Component: monitoring-image
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+# ML images are large - a scikit-learn image with pandas runs to well over a GB -
+# and every CI build pushes a new immutable tag, so an unbounded repository is a
+# real and quietly growing cost. The policy is a JSON string, not structured
+# YAML.
+#
+# Untagged images are expired fast: they are layers orphaned by a replaced
+# manifest and reference nothing.
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: LifecyclePolicy
+metadata:
+  name: fraud-detection-pipeline-lifecycle
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    repository: mlops/fraud-detection-pipeline
+    policy: |
+      {
+        "rules": [
+          {
+            "rulePriority": 1,
+            "description": "Expire untagged images after 3 days",
+            "selection": {
+              "tagStatus": "untagged",
+              "countType": "sinceImagePushed",
+              "countUnit": "days",
+              "countNumber": 3
+            },
+            "action": { "type": "expire" }
+          },
+          {
+            "rulePriority": 2,
+            "description": "Keep the 30 most recent images - a compiled pipeline version pins a digest, so retention must outlive the pipeline versions still in KFP",
+            "selection": {
+              "tagStatus": "any",
+              "countType": "imageCountMoreThan",
+              "countNumber": 30
+            },
+            "action": { "type": "expire" }
+          }
+        ]
+      }
+
+---
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: LifecyclePolicy
+metadata:
+  name: fraud-detection-ingestion-lifecycle
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    repository: mlops/fraud-detection-ingestion
+    policy: |
+      {
+        "rules": [
+          {
+            "rulePriority": 1,
+            "description": "Expire untagged images after 3 days",
+            "selection": {
+              "tagStatus": "untagged",
+              "countType": "sinceImagePushed",
+              "countUnit": "days",
+              "countNumber": 3
+            },
+            "action": { "type": "expire" }
+          },
+          {
+            "rulePriority": 2,
+            "description": "Keep the 15 most recent images",
+            "selection": {
+              "tagStatus": "any",
+              "countType": "imageCountMoreThan",
+              "countNumber": 15
+            },
+            "action": { "type": "expire" }
+          }
+        ]
+      }
+
+---
+apiVersion: ecr.aws.m.upbound.io/v1beta1
+kind: LifecyclePolicy
+metadata:
+  name: fraud-detection-monitoring-lifecycle
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    repository: mlops/fraud-detection-monitoring
+    policy: |
+      {
+        "rules": [
+          {
+            "rulePriority": 1,
+            "description": "Expire untagged images after 3 days",
+            "selection": {
+              "tagStatus": "untagged",
+              "countType": "sinceImagePushed",
+              "countUnit": "days",
+              "countNumber": 3
+            },
+            "action": { "type": "expire" }
+          },
+          {
+            "rulePriority": 2,
+            "description": "Keep the 15 most recent images",
+            "selection": {
+              "tagStatus": "any",
+              "countType": "imageCountMoreThan",
+              "countNumber": 15
+            },
+            "action": { "type": "expire" }
+          }
+        ]
+      }
