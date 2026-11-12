@@ -122,17 +122,19 @@ automatic consequence of training. See
 
 | Namespace | Holds | Created by |
 |-----------|-------|------------|
-| `mlops-system` | MLflow, PostgreSQL, ingestion worker, Evidently, metrics exporter, Crossplane claims | This repo |
+| `kubeflow` | Kubeflow Pipelines, its bundled MySQL, Argo Workflows | This repo |
+| `mlops-system` | cert-manager, PostgreSQL, MLflow, KServe controller, ingestion worker, Evidently, metrics exporter, Crossplane claims | This repo |
 | `mlops` | Fraud detection InferenceService and application workloads | This repo |
 | `monitoring` | Dashboard ConfigMaps, PrometheusRules, AlertmanagerConfig | EKS platform (written into) |
 
 Namespaces are created by this repository rather than the platform's shared
 namespace chart, so an EKS-only cluster has none of them.
 
-> Kubeflow Pipelines' upstream Kustomize overlay hardcodes the `kubeflow`
-> namespace and warns that changing it also requires patching a cluster-scoped
-> ClusterRoleBinding. Which namespace KFP ends up in is an open decision — see
-> [docs/compatibility.md](docs/compatibility.md#4-kfp-hardcodes-the-kubeflow-namespace-with-a-known-gotcha).
+`kubeflow` is a separate namespace because KFP's upstream overlay hardcodes it
+and warns that moving it requires patching a cluster-scoped ClusterRoleBinding.
+Everything this repository fully controls lives in `mlops-system`. Both the
+`mlops` AppProject and the `mlops-workload` IRSA trust policy in the EKS
+platform have been extended to cover `kubeflow`.
 
 ---
 
@@ -213,12 +215,13 @@ means static validation only.
 
 ### Open decisions blocking the next phase
 
-1. **KFP namespace** — upstream hardcodes `kubeflow`; the instruction was
-   `mlops-system`. Running it outside `kubeflow` needs an explicit patch to the
-   cache-deployer ClusterRoleBinding plus an audit for further literals.
-2. **Runner scale set ownership** — the EKS platform now owns
-   `platform-runners`, so `infrastructure/arc/runner-scale-set/` is not
-   populated. Workflows will use `runs-on: platform-runners` unless a dedicated
-   MLOps scale set is wanted.
-3. **GitHub OIDC for AWS** — requires an IAM OIDC provider and role, which only
-   the EKS repository's Terraform can create. A cross-repo dependency.
+1. **Runner scale set ownership** — the EKS platform owns `platform-runners`,
+   so `infrastructure/arc/` is intentionally not populated with a second scale
+   set. Workflows will use `runs-on: platform-runners` unless a dedicated MLOps
+   pool is wanted.
+2. **GitHub OIDC for AWS** — requires an IAM OIDC provider and a role, which
+   only the EKS repository's Terraform can create. A cross-repo dependency that
+   blocks the CI workflows in Phase 4, not Phase 2.
+
+*Resolved:* KFP runs in the `kubeflow` namespace; KFP uses its bundled MySQL and
+MLflow uses PostgreSQL.
