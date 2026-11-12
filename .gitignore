@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# DVC - dataset objects live in S3, never in Git
+/applications/fraud-detection/data/
+*.dvc.lock
+
+# Compiled KFP pipeline specs.
+#
+# Deliberately ignored. The release flow compiles the pipeline in CI against an
+# immutable image digest and uploads it straight to the KFP API - committing the
+# generated YAML would create a second source of truth that drifts from the
+# digest actually deployed. See docs/pipeline-release-process.md.
+/applications/fraud-detection/pipelines/*.yaml
+/applications/fraud-detection/pipelines/*.json
+
+# Local AWS / kube config leakage
+.env
+*.pem
+kubeconfig*

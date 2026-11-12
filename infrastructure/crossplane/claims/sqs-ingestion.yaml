@@ -1,0 +1,106 @@
+# Dataset ingestion queue and its dead-letter queue.
+#
+# Flow: S3 upload → EventBridge → SQS → in-cluster ingestion worker.
+#
+# EventBridge rather than S3 bucket notifications configured directly: the
+# bucket is Crossplane-managed, and an S3 BucketNotification resource would be a
+# second controller writing to the same bucket's notification configuration.
+# EventBridge reads S3 events from the account event bus instead, so the rule
+# lives beside the queue rather than inside the bucket.
+#
+# NOTE: the EventBridge rule itself is NOT provisioned here. The platform's
+# Crossplane activation policy serves only S3, ECR, and SQS - there is no
+# events.aws.m.upbound.io. Creating it is a documented manual step in
+# docs/dataset-ingestion.md, and activating the EventBridge provider in the EKS
+# repository is the follow-up that would close it.
+---
+# The DLQ is declared first because the primary queue's redrive policy
+# references its ARN.
+#
+# A queue without a DLQ silently drops messages that fail repeatedly. On a
+# dataset ingestion queue that means losing exactly the uploads that reveal a
+# malformed file - the ones worth investigating.
+apiVersion: sqs.aws.m.upbound.io/v1beta1
+kind: Queue
+metadata:
+  name: fraud-detection-ingestion-dlq
+  namespace: mlops-system
+spec:
+  forProvider:
+    name: fraud-detection-ingestion-dlq
+    region: ap-south-1
+    # SQS queues are not encrypted at rest unless asked. SQS-managed encryption
+    # needs no KMS key to provision and carries no per-request KMS charge.
+    sqsManagedSseEnabled: true
+    # 14 days, the maximum. A failed ingestion is the thing you most want still
+    # present on Monday morning.
+    messageRetentionSeconds: 1209600
+    tags:
+      Workload: mlops
+      Component: ingestion-dlq
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+apiVersion: sqs.aws.m.upbound.io/v1beta1
+kind: Queue
+metadata:
+  name: fraud-detection-ingestion
+  namespace: mlops-system
+  labels:
+    # Selected by the QueueRedrivePolicy below.
+    queue: fraud-detection-ingestion
+spec:
+  forProvider:
+    name: fraud-detection-ingestion
+    region: ap-south-1
+    sqsManagedSseEnabled: true
+    # Must exceed the worst case time the worker takes to create and confirm an
+    # ingestion Job. Too low and SQS redelivers while the first Job is still
+    # running - which the worker's deterministic Job naming makes harmless, but
+    # it still wastes a reconcile.
+    visibilityTimeoutSeconds: 300
+    # 4 days.
+    messageRetentionSeconds: 345600
+    # Long polling. At 0 the worker burns request charges on empty receives and
+    # adds latency; 20s is the maximum and almost always correct.
+    receiveWaitTimeSeconds: 20
+    maxMessageSize: 262144
+    tags:
+      Workload: mlops
+      Component: ingestion-queue
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+# Redrive policy as a separate resource.
+#
+# It is not inline on the queue above because `redrivePolicy` is a JSON string
+# and the DLQ's ARN is not known until the DLQ exists. Splitting it out lets
+# Crossplane resolve the *queue* by label, so only the DLQ ARN has to be
+# written literally - and the provider offers no reference mechanism for an ARN
+# embedded in a JSON string field. Upstream's own example carries the annotation
+# "It requires a real queue arn to be specified".
+#
+# SQS ARNs are deterministic: arn:aws:sqs:<region>:<account>:<name>. Replace the
+# account ID below.
+#
+# maxReceiveCount 3: an ingestion failure is usually a malformed file, which no
+# number of retries will fix. Three attempts distinguishes a transient API error
+# from a genuinely bad upload without burning a long retry budget on it.
+apiVersion: sqs.aws.m.upbound.io/v1beta1
+kind: QueueRedrivePolicy
+metadata:
+  name: fraud-detection-ingestion-redrive
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    queueUrlSelector:
+      matchLabels:
+        queue: fraud-detection-ingestion
+    redrivePolicy: |
+      {
+        "deadLetterTargetArn": "arn:aws:sqs:ap-south-1:111122223333:fraud-detection-ingestion-dlq",
+        "maxReceiveCount": 3
+      }

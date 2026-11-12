@@ -1,0 +1,105 @@
+# Dataset bucket - the DVC remote.
+#
+# Owned by this repository; the providers and their IAM roles are owned by the
+# EKS platform. Nothing here installs Crossplane.
+#
+# The `Workload: mlops` tag is load-bearing, not decoration. The platform's
+# mlops-workload IRSA policy authorises by tag, not by ARN:
+#
+#   s3:GetObject ... on arn:aws:s3:::*/*  if s3:BucketTag/Workload = mlops
+#
+# Omit it and every pod gets AccessDenied on this bucket, with nothing in the
+# Crossplane status to explain why - the bucket provisions perfectly.
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: Bucket
+metadata:
+  name: fraud-detection-datasets
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    tags:
+      Workload: mlops
+      Component: datasets
+      Application: fraud-detection
+      ManagedBy: crossplane
+
+---
+# Versioning is what makes a DVC revision reproducible. DVC addresses objects by
+# content hash, so a new dataset version writes new keys rather than overwriting
+# - but a corrected or re-pushed file does overwrite, and without versioning the
+# previous content is gone and older DVC revisions become unresolvable.
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketVersioning
+metadata:
+  name: fraud-detection-datasets-versioning
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-datasets
+    # Single object on the namespaced API, not a single-element list.
+    versioningConfiguration:
+      status: Enabled
+
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketServerSideEncryptionConfiguration
+metadata:
+  name: fraud-detection-datasets-encryption
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-datasets
+    rule:
+      # `rule` is a list but applyServerSideEncryptionByDefault inside it is a
+      # single object. Getting this wrong is a 400 at sync time.
+      - applyServerSideEncryptionByDefault:
+          sseAlgorithm: AES256
+        bucketKeyEnabled: true
+
+---
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketPublicAccessBlock
+metadata:
+  name: fraud-detection-datasets-public-access-block
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-datasets
+    # All four default to false when omitted, which is the opposite of what the
+    # resource name suggests.
+    blockPublicAcls: true
+    blockPublicPolicy: true
+    ignorePublicAcls: true
+    restrictPublicBuckets: true
+
+---
+# Aborting incomplete multipart uploads matters more than it looks for a dataset
+# bucket: a failed upload of a multi-GB CSV leaves parts that are billed but do
+# not appear in an object listing at all.
+#
+# Noncurrent versions are kept for 90 days rather than the platform default of
+# 30 - long enough that an older DVC revision referenced by a past training run
+# still resolves.
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: BucketLifecycleConfiguration
+metadata:
+  name: fraud-detection-datasets-lifecycle
+  namespace: mlops-system
+spec:
+  forProvider:
+    region: ap-south-1
+    bucket: fraud-detection-datasets
+    rule:
+      - id: dataset-retention
+        status: Enabled
+        filter:
+          - {}
+        abortIncompleteMultipartUpload:
+          - daysAfterInitiation: 7
+        noncurrentVersionExpiration:
+          - noncurrentDays: 90
