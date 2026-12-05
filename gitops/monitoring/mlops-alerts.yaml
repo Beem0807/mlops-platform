@@ -148,7 +148,7 @@ spec:
                           annotations:
                             summary: Input distribution has drifted across most features
                             description: >-
-                              {{ `{{ with query "fraud_drifted_columns" }}` }}{{ `{{ . | first | value | printf "%.0f" }}` }}{{ `{{ end }}` }}
+                              {{ `{{ with query "fraud_drifted_columns" }}{{ . | first | value | printf "%.0f" }}{{ end }}` }}
                               of 29 features drifted, crossing the dataset
                               threshold. A shift this broad is more often an
                               upstream feature-engineering change than a
