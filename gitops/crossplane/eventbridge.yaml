@@ -88,6 +88,15 @@ spec:
                 spec:
                   forProvider:
                     region: {{ .values.region }}
+                    # Required, even though it is AWS's default bus and Terraform's
+                    # own schema defaults it. Upjet builds this resource's external
+                    # ID by joining parameters - `event_bus_name/name` for the rule,
+                    # `event_bus_name/rule/target_id` for the target - and does so
+                    # *before* the Terraform schema defaults are applied, so an
+                    # absent key fails the connect step with
+                    # `cannot get ID: event_bus_name cannot be empty`. No AWS call
+                    # is ever made, so the error does not mention a bus.
+                    eventBusName: default
                     description: Dataset uploads under raw/ in the fraud detection dataset bucket
                     state: ENABLED
                     eventPattern: "{\n  \"source\": [\"aws.s3\"],\n  \"detail-type\": [\"Object Created\"],\n  \"detail\"\
@@ -107,6 +116,15 @@ spec:
                 spec:
                   forProvider:
                     region: {{ .values.region }}
+                    # Required, even though it is AWS's default bus and Terraform's
+                    # own schema defaults it. Upjet builds this resource's external
+                    # ID by joining parameters - `event_bus_name/name` for the rule,
+                    # `event_bus_name/rule/target_id` for the target - and does so
+                    # *before* the Terraform schema defaults are applied, so an
+                    # absent key fails the connect step with
+                    # `cannot get ID: event_bus_name cannot be empty`. No AWS call
+                    # is ever made, so the error does not mention a bus.
+                    eventBusName: default
                     ruleSelector:
                       matchLabels:
                         rule: fraud-detection-dataset-upload

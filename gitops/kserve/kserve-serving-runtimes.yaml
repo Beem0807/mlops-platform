@@ -1,0 +1,140 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kserve-serving-runtimes
+  namespace: argocd
+  annotations:
+    # Wave 3: after kserve-resources (wave 2). A ClusterServingRuntime is
+    # admitted through `clusterservingruntime.kserve-webhook-server.validator`,
+    # which the wave 2 chart registers and the wave 2 controller serves, so
+    # creating one before that Deployment is ready fails with a webhook
+    # connection error rather than a validation error.
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kserve
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-kserve-serving-runtimes-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kserve
+    spec:
+      project: mlops
+      source:
+        # ── Why this is a third KServe Application ──────────────────────────
+        #
+        # A ClusterServingRuntime says which container serves a model format.
+        # `fraud-detection` asks for one by name:
+        #
+        #   predictor.model.runtime: kserve-sklearnserver
+        #
+        # Nothing in the other two charts creates it. kserve-crd ships the
+        # CRD; kserve-resources ships the controller, the RBAC that lets it
+        # read clusterservingruntimes and the webhook that validates them -
+        # but no runtime objects. Verified by rendering the v0.21.0 chart:
+        # its only cluster-scoped non-RBAC object is one
+        # ClusterStorageContainer.
+        #
+        # Upstream moved the runtimes into this chart. Without it the
+        # InferenceService stays unready with no runtime to match the sklearn
+        # model format, which looks like a storageUri or model problem and is
+        # not one.
+        repoURL: ghcr.io/kserve/charts
+        chart: kserve-runtime-configs
+        targetRevision: v0.21.0
+        helm:
+          releaseName: kserve-runtime-configs
+          values: |
+            kserve:
+              # Pins the image tag for every runtime below that does not
+              # carry its own. The chart defaults `tag: ""` to this value, so
+              # leaving it unset is what would produce a floating tag.
+              version: v0.21.0
+
+              # Large-language-model serving configs. Not used here, and they
+              # are the chart's other cluster-scoped output.
+              llmisvcConfigs:
+                enabled: false
+
+              servingruntime:
+                # Off by default in the chart - which is the whole reason
+                # this Application exists.
+                enabled: true
+
+                # ── Why thirteen of fourteen are disabled ────────────────
+                #
+                # `disabled` does not drop the object. It renders
+                # `spec.disabled: true` on the ClusterServingRuntime, which
+                # is what stops KServe matching it - verified by rendering
+                # the chart, which emits all fourteen either way.
+                #
+                # It is worth setting because a ClusterServingRuntime
+                # advertises `autoSelect: true` for its model formats.
+                # Fourteen enabled runtimes means fourteen objects eligible
+                # to claim an InferenceService that names no runtime. Only
+                # sklearn should be selectable here.
+                #
+                # Adding a model format later means flipping one `disabled`,
+                # and the diff says which runtime arrived and why.
+                sklearnserver:
+                  disabled: false
+
+                vllmserver:
+                  disabled: true
+                  # Pinned only to keep a mutable tag out of the cluster.
+                  # The chart's default for this one runtime is
+                  # `vllm/vllm-openai:latest`, and because `disabled` keeps
+                  # the object rather than removing it, that tag would be
+                  # stored in the cluster even though nothing ever pulls it.
+                  # v0.34.0 is a real released tag, chosen for being the
+                  # newest at the time of writing; the value is otherwise
+                  # arbitrary, since no pod references it.
+                  tag: v0.34.0
+
+                tensorflow:
+                  disabled: true
+                mlserver:
+                  disabled: true
+                xgbserver:
+                  disabled: true
+                huggingfaceserver:
+                  disabled: true
+                huggingfaceserver_multinode:
+                  disabled: true
+                tritonserver:
+                  disabled: true
+                pmmlserver:
+                  disabled: true
+                predictiveserver:
+                  disabled: true
+                paddleserver:
+                  disabled: true
+                lgbserver:
+                  disabled: true
+                autogluonserver:
+                  disabled: true
+                torchserve:
+                  disabled: true
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          # A ClusterServingRuntime's container spec is large enough that
+          # client-side apply would store it in the last-applied annotation
+          # and risk the 256 KiB metadata limit.
+          - ServerSideApply=true
