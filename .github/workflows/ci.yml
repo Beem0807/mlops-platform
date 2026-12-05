@@ -1,0 +1,96 @@
+# Validation. The only workflow here that needs nothing to exist yet.
+#
+# The other three all depend on infrastructure: build-images.yml needs ECR,
+# train.yml and pipeline.yml need Kubeflow reachable from a self-hosted runner
+# inside the cluster. So on a first push they cannot succeed, and the
+# documented advice is to cancel them.
+#
+# This one runs on a GitHub-hosted runner with no credentials and no cluster,
+# so it is green from the first commit. That is deliberate: a reader looking at
+# the Actions tab of a repository that has never been deployed should see
+# something that passes.
+#
+# It also runs on pull_request, where the other three do not run at all -
+# their triggers are pushes to main.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# No id-token: nothing here talks to AWS. No contents: write: nothing commits.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast, and needs only PyYAML. Kept separate from the test job so a broken
+  # invariant is reported in seconds rather than after a 400 MB install.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install kustomize
+        # Not strictly required - verify.py skips the render check without it -
+        # but that check covers the one failure mode kustomize itself hides: a
+        # patch whose target matches nothing is silently ignored.
+        run: |
+          set -euo pipefail
+          curl -sS -L -o /tmp/kustomize.tar.gz \
+            https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.0/kustomize_v5.8.0_linux_amd64.tar.gz
+          tar -xzf /tmp/kustomize.tar.gz -C /usr/local/bin kustomize
+          kustomize version
+
+      - name: Repo invariants
+        # Every check here guards a SILENT failure. See .github/CI.md.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'PyYAML==6.0.3' 'kfp==2.18.0'
+          python3 scripts/verify.py
+
+      - name: yamllint
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet yamllint
+          yamllint -c .yamllint.yaml gitops/ kustomize/
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: applications/fraud-detection/requirements/test.txt
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r applications/fraud-detection/requirements/test.txt
+
+      - name: Install the DVC CLI, isolated
+        # dvc[s3] and boto3 cannot co-resolve, which is why the pipeline image
+        # keeps DVC in its own virtualenv. Same trick here: a separate venv,
+        # only its binary on PATH, so the worker integration tests run instead
+        # of skipping.
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/dvcvenv
+          /tmp/dvcvenv/bin/python -m pip install --quiet 'dvc[s3]==3.67.1'
+          echo "/tmp/dvcvenv/bin" >> "$GITHUB_PATH"
+
+      - name: pytest
+        run: python3 -m pytest -q

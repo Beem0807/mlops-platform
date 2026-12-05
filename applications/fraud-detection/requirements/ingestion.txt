@@ -1,0 +1,16 @@
+# Image: fraud-detection-ingestion
+# The SQS worker. Validates a batch, registers it with DVC, commits the pointer.
+#
+# No scikit-learn and no mlflow: this image never trains or scores anything. It
+# imports preprocessing.validate for the schema check, which needs pandas only.
+#
+# No s3fs either: the worker downloads the object with boto3 and then reads a
+# LOCAL file, so pandas never sees an s3:// path.
+-r common.txt
+
+boto3==1.44.2
+
+# GitHub App authentication. PyJWT signs the App assertion; the [crypto] extra
+# pulls in cryptography, which is what provides RS256.
+PyJWT[crypto]==2.15.1
+requests==2.34.2

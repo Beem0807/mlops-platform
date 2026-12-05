@@ -1,0 +1,264 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-alerts
+  namespace: argocd
+  annotations:
+    # Wave 22: after the exporter (21). Rules that reference a metric nothing
+    # produces yet are valid and simply never fire, so the ordering is for
+    # tidiness rather than correctness.
+    argocd.argoproj.io/sync-wave: "22"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-alerts-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-alerts
+          values: |
+            resources:
+              # Every expression below uses a metric that is actually produced:
+              #
+              #   fraud_*   src/monitoring/exporter.py
+              #   keda_*    the KEDA chart's metricServer, ServiceMonitor
+              #             enabled with release: prometheus
+              #   kube_*    kube-state-metrics, bundled with
+              #             kube-prometheus-stack
+              #
+              # Nothing alerts on SQS queue depth from CloudWatch: no
+              # CloudWatch exporter is deployed, so those metrics do not exist
+              # in this Prometheus. KEDA's own reading of the queue is used
+              # instead, which is the same number the autoscaler acts on.
+              - apiVersion: monitoring.coreos.com/v1
+                kind: PrometheusRule
+                metadata:
+                  name: mlops-fraud-detection
+                  namespace: monitoring
+                  labels:
+                    release: prometheus
+                    notify: slack
+                    app.kubernetes.io/part-of: mlops-platform
+                spec:
+                  groups:
+                    - name: fraud-detection-drift
+                      rules:
+                        # The most important rule here, and the least obvious.
+                        #
+                        # "No drift" and "the drift job stopped working" look
+                        # identical on a dashboard: both show a flat, low
+                        # number. This separates them. Without it, a wedged
+                        # exporter reads as a healthy model indefinitely.
+                        - alert: FraudDriftReportStale
+                          expr: time() - fraud_drift_last_success_timestamp_seconds > 3600
+                          for: 10m
+                          labels:
+                            severity: warning
+                            # notify=slack must be on the ALERT, not just on the
+                            # PrometheusRule's metadata. Alertmanager matches alert
+                            # labels; the metadata label is only how the Prometheus
+                            # Operator selects the rule file. Without this the alert
+                            # fires and reaches nobody - see the platform's
+                            # gitops/alerts/README.md.
+                            notify: slack
+                            component: mlops-monitoring
+                          annotations:
+                            summary: Drift report is over an hour old
+                            description: >-
+                              The last successful drift computation was
+                              {{ `{{ printf "%.0f" $value }}` }}s ago. The exporter
+                              recomputes every 15 minutes, so this means the
+                              refresh loop is failing - most likely it cannot
+                              read the payload logs or the reference data.
+                              Current drift numbers on the dashboard are stale.
+                              Check the exporter logs in namespace mlops.
+
+                        # Distinct from stale: nothing is scraping it at all.
+                        - alert: FraudDriftExporterAbsent
+                          expr: absent(fraud_drift_threshold)
+                          for: 15m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-monitoring
+                          annotations:
+                            summary: Drift exporter is not being scraped
+                            description: >-
+                              fraud_drift_threshold is a constant the exporter
+                              publishes on every scrape, so its absence means
+                              the pod is down or the PodMonitor is not
+                              selecting it. Check that the PodMonitor in
+                              namespace mlops carries the label
+                              release=prometheus.
+
+                        # The actionable drift signal.
+                        #
+                        # Amount is the one feature with real-world meaning -
+                        # 28 of the 29 are anonymous PCA components, so
+                        # "V14 drifted" cannot be acted on. This fires on the
+                        # one a human can investigate.
+                        - alert: FraudTransactionAmountDrift
+                          expr: fraud_amount_drift_score > on() group_left() fraud_drift_threshold
+                          for: 30m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-model
+                          annotations:
+                            summary: Transaction Amount distribution has drifted
+                            description: >-
+                              Normed Wasserstein distance for Amount is
+                              {{ `{{ printf "%.3f" $value }}` }} against the data the
+                              served model was trained on, sustained for 30
+                              minutes. The model has not necessarily got worse -
+                              input drift is not a performance measurement - but
+                              the traffic no longer resembles the training set.
+                              Consider retraining on recent data.
+
+                        # The aggregate. Deliberately a separate alert: a
+                        # broad shift across the PCA components usually means
+                        # an upstream feature pipeline changed, which is a
+                        # different investigation from Amount moving.
+                        - alert: FraudDatasetDrift
+                          expr: fraud_dataset_drifted == 1
+                          for: 30m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-model
+                          annotations:
+                            summary: Input distribution has drifted across most features
+                            description: >-
+                              {{ `{{ with query "fraud_drifted_columns" }}` }}{{ `{{ . | first | value | printf "%.0f" }}` }}{{ `{{ end }}` }}
+                              of 29 features drifted, crossing the dataset
+                              threshold. A shift this broad is more often an
+                              upstream feature-engineering change than a
+                              genuine change in traffic. Compare the
+                              preprocessing code against the registered model's
+                              image_source_sha tag in MLflow - preprocessing ships
+                              inside the image, so that is the commit whose code
+                              actually ran. git_sha is the commit the run was
+                              submitted from and can be newer.
+
+                    - name: fraud-detection-ingestion
+                      rules:
+                        # Messages accumulating means workers are not clearing
+                        # them. The ScaledJob runs one at a time by design, so
+                        # a small backlog is normal and only a sustained one
+                        # matters.
+                        - alert: FraudIngestionBacklog
+                          expr: |
+                            max by (scaledObject) (
+                              keda_scaler_metrics_value{scaledObject="fraud-detection-ingestion"}
+                            ) > 5
+                          for: 20m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-ingestion
+                          annotations:
+                            summary: Dataset ingestion queue is backing up
+                            description: >-
+                              KEDA reports {{ `{{ printf "%.0f" $value }}` }} messages
+                              on fraud-detection-ingestion for 20 minutes. The
+                              worker processes one batch per Job, so either
+                              batches are arriving faster than they can be
+                              validated and committed, or every Job is failing
+                              and the messages are being redelivered.
+
+                        - alert: FraudIngestionJobsFailing
+                          expr: |
+                            increase(
+                              kube_job_status_failed{namespace="mlops-system",
+                                                     job_name=~"fraud-detection-ingestion.*"}[1h]
+                            ) > 2
+                          for: 5m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-ingestion
+                          annotations:
+                            summary: Dataset ingestion Jobs are failing
+                            description: >-
+                              More than two ingestion Jobs failed in the last
+                              hour. The SQS redrive policy moves a message to
+                              fraud-detection-ingestion-dlq after three
+                              receives, so repeated failures mean batches are
+                              being dropped into the DLQ. Note that a
+                              schema-invalid batch is NOT this - the worker
+                              deletes those deliberately - so this indicates a
+                              transient failure that is not transient.
+
+                        # A scaler that cannot read the queue has stopped
+                        # autoscaling, which looks like "no new data" rather
+                        # than a failure.
+                        - alert: FraudIngestionScalerErrors
+                          expr: |
+                            increase(
+                              keda_scaler_errors_total{scaledObject="fraud-detection-ingestion"}[30m]
+                            ) > 0
+                          for: 10m
+                          labels:
+                            severity: warning
+                            notify: slack
+                            component: mlops-ingestion
+                          annotations:
+                            summary: KEDA cannot read the ingestion queue
+                            description: >-
+                              The SQS scaler is erroring, so no Job will be
+                              created even when a dataset is uploaded. Usually
+                              the keda-operator's Pod Identity association is
+                              missing or its role lost
+                              sqs:GetQueueAttributes - see
+                              terraform/keda.tf in the platform repository.
+
+                    - name: fraud-detection-serving
+                      rules:
+                        - alert: FraudPredictorUnavailable
+                          expr: |
+                            kube_deployment_status_replicas_available{
+                              namespace="mlops",
+                              deployment=~"fraud-detection-predictor.*"
+                            } == 0
+                          for: 5m
+                          labels:
+                            severity: critical
+                            notify: slack
+                            component: mlops-serving
+                          annotations:
+                            summary: Fraud detection predictor has no available replicas
+                            description: >-
+                              No predictor pod is ready. The usual cause is the
+                              storage-initializer failing to download
+                              storageUri - either the model version in the
+                              InferenceService does not exist in the bucket, or
+                              the ServiceAccount lost its role annotation.
+                              Check the init container logs.
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

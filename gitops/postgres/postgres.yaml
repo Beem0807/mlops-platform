@@ -1,0 +1,255 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-postgres
+  namespace: argocd
+  annotations:
+    # Wave 1: needs only the namespace. MLflow (wave 3) waits on it.
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: postgres
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-postgres-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: postgres
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-postgres
+          values: |
+            # PostgreSQL - backend store for MLflow's experiments and model registry.
+            #
+            # A StatefulSet with the official image rather than a Helm chart.
+            # The Bitnami chart is unusable here: since Bitnami's 2025
+            # distribution change the free repositories carry only `latest`,
+            # every pinned version tag 404s, and the chart ships `tag: latest`
+            # as its default - which contradicts this platform's rule on
+            # immutable image references. See docs/compatibility.md finding 8.
+            #
+            # CloudNativePG was considered and deferred: it is the right answer
+            # once HA failover or scheduled base backups matter, and a second
+            # operator plus a CRD for one MVP metadata database is not. The
+            # platform's nightly Velero schedule already captures this PVC.
+            #
+            # This database is NOT shared with Kubeflow Pipelines. KFP runs on
+            # its own bundled MySQL in the kubeflow namespace - two engines, no
+            # relationship between them.
+            resources:
+
+              # ── Password ────────────────────────────────────────────────────
+              # Generated in-cluster by External Secrets rather than read from
+              # AWS Secrets Manager, so this repository needs no Terraform
+              # change in the platform repo and no manual AWS step.
+              - apiVersion: generators.external-secrets.io/v1alpha1
+                kind: Password
+                metadata:
+                  name: mlops-postgres-password
+                  namespace: mlops-system
+                spec:
+                  length: 32
+                  digits: 5
+                  # No symbols. The password is interpolated into a libpq
+                  # connection URI in MLflow's --backend-store-uri, where an
+                  # unescaped '@', '/' or ':' silently truncates the host.
+                  symbols: 0
+                  noUpper: false
+                  allowRepeat: true
+
+              - apiVersion: external-secrets.io/v1beta1
+                kind: ExternalSecret
+                metadata:
+                  name: mlops-postgres
+                  namespace: mlops-system
+                spec:
+                  # refreshInterval: 0 is load-bearing, not a default.
+                  #
+                  # A generator produces a NEW value every time it is refreshed.
+                  # With any non-zero interval this Secret would be rewritten on
+                  # schedule while PostgreSQL keeps the password it was
+                  # initialised with in its data directory - so MLflow would
+                  # start failing authentication at a random point hours later,
+                  # with nothing in the diff to explain it.
+                  refreshInterval: "0"
+                  target:
+                    name: mlops-postgres
+                    creationPolicy: Owner
+                    # The generator yields a single `password` key. MLflow's
+                    # chart reads an existing secret expecting BOTH a username
+                    # and a password key, so the username is templated in as a
+                    # literal here rather than stored anywhere.
+                    template:
+                      engineVersion: v2
+                      data:
+                        username: mlflow
+                        password: "{{ `{{ .password }}` }}"
+                  dataFrom:
+                    - sourceRef:
+                        generatorRef:
+                          apiVersion: generators.external-secrets.io/v1alpha1
+                          kind: Password
+                          name: mlops-postgres-password
+
+              # ── Service ─────────────────────────────────────────────────────
+              - apiVersion: v1
+                kind: Service
+                metadata:
+                  name: mlops-postgres
+                  namespace: mlops-system
+                  labels:
+                    app.kubernetes.io/name: postgres
+                    app.kubernetes.io/part-of: mlops-platform
+                spec:
+                  # Headless: a StatefulSet pod gets a stable DNS name and there
+                  # is exactly one replica, so load balancing has nothing to do.
+                  clusterIP: None
+                  selector:
+                    app.kubernetes.io/name: postgres
+                  ports:
+                    - name: postgres
+                      port: 5432
+                      targetPort: postgres
+
+              # ── StatefulSet ─────────────────────────────────────────────────
+              - apiVersion: apps/v1
+                kind: StatefulSet
+                metadata:
+                  name: mlops-postgres
+                  namespace: mlops-system
+                  labels:
+                    app.kubernetes.io/name: postgres
+                    app.kubernetes.io/part-of: mlops-platform
+                  annotations:
+                    # Roll the pod when the generated password Secret changes.
+                    # With refreshInterval 0 that should happen exactly once, on
+                    # first sync.
+                    reloader.stakater.com/auto: "true"
+                spec:
+                  serviceName: mlops-postgres
+                  replicas: 1
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: postgres
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: postgres
+                        app.kubernetes.io/part-of: mlops-platform
+                    spec:
+                      # Workload nodes, not the platform's core nodes.
+                      nodeSelector:
+                        app: workload
+                      tolerations:
+                        - key: app
+                          operator: Equal
+                          value: workload
+                          effect: NoSchedule
+                      # uid/gid 70 is the `postgres` user in the *alpine*
+                      # image specifically - its Dockerfile does
+                      # `addgroup -g 70 -S postgres; adduser -u 70 ...`. The
+                      # debian variants use 999 instead, so switching the image
+                      # tag off -alpine without changing these numbers leaves
+                      # the data directory unwritable and initdb fails.
+                      #
+                      # Starting as non-root is supported: the entrypoint only
+                      # drops privileges when it finds itself running as root
+                      # (`if [ "$(id -u)" = '0' ]; then exec gosu postgres`),
+                      # and otherwise proceeds as the current user. fsGroup is
+                      # what makes the gp3 volume writable by it.
+                      securityContext:
+                        runAsNonRoot: true
+                        runAsUser: 70
+                        runAsGroup: 70
+                        fsGroup: 70
+                        seccompProfile:
+                          type: RuntimeDefault
+                      containers:
+                        - name: postgres
+                          image: docker.io/library/postgres:17.6-alpine
+                          imagePullPolicy: IfNotPresent
+                          ports:
+                            - name: postgres
+                              containerPort: 5432
+                          env:
+                            - name: POSTGRES_DB
+                              value: mlflow
+                            - name: POSTGRES_USER
+                              value: mlflow
+                            - name: POSTGRES_PASSWORD
+                              valueFrom:
+                                secretKeyRef:
+                                  name: mlops-postgres
+                                  key: password
+                            # The alpine image's default data directory is the
+                            # mount root, and initdb refuses to run in a
+                            # directory containing lost+found. A subdirectory
+                            # avoids it.
+                            - name: PGDATA
+                              value: /var/lib/postgresql/data/pgdata
+                          volumeMounts:
+                            - name: data
+                              mountPath: /var/lib/postgresql/data
+                          # pg_isready against the real database and user, not
+                          # a TCP check: the port listens before the database
+                          # is able to answer queries.
+                          readinessProbe:
+                            exec:
+                              command: ["pg_isready", "-U", "mlflow", "-d", "mlflow"]
+                            initialDelaySeconds: 10
+                            periodSeconds: 10
+                            timeoutSeconds: 5
+                          livenessProbe:
+                            exec:
+                              command: ["pg_isready", "-U", "mlflow", "-d", "mlflow"]
+                            initialDelaySeconds: 30
+                            periodSeconds: 20
+                            timeoutSeconds: 5
+                          resources:
+                            requests:
+                              cpu: 100m
+                              memory: 256Mi
+                            limits:
+                              cpu: "1"
+                              memory: 1Gi
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            readOnlyRootFilesystem: false
+                            capabilities:
+                              drop:
+                                - ALL
+                  volumeClaimTemplates:
+                    - metadata:
+                        name: data
+                      spec:
+                        accessModes: ["ReadWriteOnce"]
+                        # gp3 is the platform's default StorageClass, created by
+                        # the EBS CSI driver.
+                        storageClassName: gp3
+                        resources:
+                          requests:
+                            storage: 10Gi
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

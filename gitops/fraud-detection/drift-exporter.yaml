@@ -1,0 +1,255 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-drift-exporter
+  namespace: argocd
+  annotations:
+    # Wave 21: after the InferenceService (20). The exporter tolerates having
+    # no payload logs yet - it reports insufficient_data and keeps serving -
+    # but starting it after serving means its first cycle has something to
+    # read rather than logging a scary-looking skip.
+    argocd.argoproj.io/sync-wave: "21"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        # Gated, like the platform's runner scale set.
+        #
+        # Both resources below depend on artifacts the FIRST pipeline run
+        # produces - a registered model under models/<version>/ and its
+        # reference data under reference/<model>/<version>/ - plus an image in
+        # an ECR repository that Crossplane only creates at wave 1 of this same
+        # sync. On a fresh install none of that exists yet, so without this
+        # gate the Application is permanently Degraded: the
+        # storage-initializer cannot fetch storageUri, and the exporter sits in
+        # ImagePullBackOff.
+        #
+        # Gating on the generator means no Application is created at all -
+        # nothing red in the UI, and nothing to prune when it is later
+        # enabled. Once the artifacts exist, label the ArgoCD cluster Secret
+        # with mlops-model=available - see docs/deployment.md.
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            mlops-model: available
+        values:
+          accountId: '{{index .metadata.annotations "aws-account-id"}}'
+          region: '{{index .metadata.labels "region"}}'
+          servingRoleArn: '{{index .metadata.annotations "mlops-serving-role-arn"}}'
+
+          # ── The two fields a human edits in this file ────────────────────
+          #
+          # monitoringVersion: rewritten by scripts/pin-images.py to
+          # '@sha256:...' after the first build. Only the version is hoistable -
+          # the registry host comes from accountId and region above, which are
+          # per-cluster.
+          #
+          # referenceData: the drift baseline. HALF OF A PROMOTION - it must
+          # move to the same version as modelUri in
+          # gitops/fraud-detection/inference-service.yaml, in the same commit. Point a
+          # new model at an old reference and the exporter reports drift that is
+          # not there, or misses drift that is, and it fails silently because a
+          # comparison against the wrong baseline still yields a plausible
+          # number. See docs/model-promotion.md.
+          monitoringVersion: ':0.1.0'
+          referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/1/training-data.parquet'
+  template:
+    metadata:
+      name: 'mlops-drift-exporter-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-drift-exporter
+          values: |
+            resources:
+              # The exporter READS only: the reference parquet and the payload
+              # logs. So it runs under the serving role - read-only on tagged
+              # buckets - rather than the pipeline role, which can write.
+              #
+              # That is why it lives in the mlops namespace: the serving role's
+              # trust policy covers system:serviceaccount:mlops:*, and the
+              # pipeline role covers mlops-system. Putting the exporter here
+              # buys least privilege for the cost of one namespace boundary.
+              - apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: fraud-detection-drift-exporter
+                  namespace: mlops
+                  annotations:
+                    eks.amazonaws.com/role-arn: {{ .values.servingRoleArn }}
+                  labels:
+                    app.kubernetes.io/name: fraud-detection-drift-exporter
+                    app.kubernetes.io/part-of: mlops-platform
+
+              # A Deployment, not a CronJob.
+              #
+              # Prometheus scrapes; something has to be listening when it
+              # calls. A CronJob would need a Pushgateway, which then owns the
+              # problem of stale metrics outliving the job that produced them -
+              # and a stale drift number is worse than a missing one, because
+              # it looks current on a dashboard.
+              - apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: fraud-detection-drift-exporter
+                  namespace: mlops
+                  labels:
+                    app.kubernetes.io/name: fraud-detection-drift-exporter
+                    app.kubernetes.io/part-of: mlops-platform
+                spec:
+                  replicas: 1
+                  # One replica, deliberately. Two would each recompute the
+                  # same comparison and publish the same series from two pods,
+                  # which Prometheus would scrape as two targets - doubling the
+                  # S3 listing cost to produce identical numbers.
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: fraud-detection-drift-exporter
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: fraud-detection-drift-exporter
+                        app.kubernetes.io/part-of: mlops-platform
+                    spec:
+                      serviceAccountName: fraud-detection-drift-exporter
+                      securityContext:
+                        runAsNonRoot: true
+                        runAsUser: 1000
+                        runAsGroup: 1000
+                        fsGroup: 1000
+                        seccompProfile:
+                          type: RuntimeDefault
+                      containers:
+                        - name: exporter
+                          # CI rewrites this to the digest it pushed.
+                          # Version from .values.monitoringVersion, at the top of this file.
+                          image: {{ .values.accountId }}.dkr.ecr.{{ .values.region }}.amazonaws.com/fraud-detection-monitoring{{ .values.monitoringVersion }}
+                          ports:
+                            - name: metrics
+                              containerPort: 9090
+                          env:
+                            - name: AWS_REGION
+                              value: {{ .values.region }}
+
+                            # The reference is VERSION-SPECIFIC on purpose.
+                            # Promoting a model changes this path, which is a
+                            # commit - the same mechanism as the
+                            # InferenceService's storageUri. Comparing live
+                            # traffic against a different model's training data
+                            # reports drift that is not there, and does so
+                            # silently, so the binding is explicit.
+                            - name: REFERENCE_DATA
+                              # From .values.referenceData, at the top of this file.
+                              value: '{{ .values.referenceData }}'
+
+                            # Production traffic, as KServe's inference logger
+                            # writes it. Decoded by src/monitoring/payloads.py:
+                            # these objects are CloudEvent records with the
+                            # inference body base64-encoded, not feature tables.
+                            - name: PAYLOAD_LOGS
+                              value: s3://nabeem-fraud-detection-artifacts/observations
+
+                            # Six hours of traffic per comparison. Long enough
+                            # to clear the 200-row minimum at demo volume,
+                            # short enough that a real shift is not diluted by
+                            # a day of normal traffic.
+                            - name: WINDOW_HOURS
+                              value: "6"
+
+                            - name: INTERVAL_SECONDS
+                              value: "900"
+
+                            # readOnlyRootFilesystem means nothing can be
+                            # written anywhere except the mounted volume.
+                            - name: TMPDIR
+                              value: /tmp
+                            - name: HOME
+                              value: /tmp
+                          resources:
+                            requests:
+                              cpu: 100m
+                              memory: 512Mi
+                            limits:
+                              # Evidently holds the reference and current
+                              # frames and computes per-column distances over
+                              # 29 columns. 2Gi is comfortable for the window
+                              # sizes here.
+                              cpu: "1"
+                              memory: 2Gi
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            readOnlyRootFilesystem: true
+                            capabilities:
+                              drop: ["ALL"]
+                          volumeMounts:
+                            - name: tmp
+                              mountPath: /tmp
+
+                          # Readiness, not liveness, on /metrics.
+                          #
+                          # The endpoint comes up before the first comparison
+                          # finishes - start_http_server runs first, on purpose
+                          # - so readiness passes early and Prometheus does not
+                          # record scrape failures during a slow first
+                          # evidently import.
+                          #
+                          # No liveness probe on /metrics: the server stays up
+                          # even when a comparison fails, which is deliberate
+                          # (a failed S3 read must not take the endpoint down).
+                          # A liveness probe would therefore never fire for the
+                          # failure that matters, and the alert on
+                          # fraud_drift_report_age_seconds is what catches a
+                          # wedged refresh loop.
+                          readinessProbe:
+                            httpGet:
+                              path: /metrics
+                              port: metrics
+                            initialDelaySeconds: 10
+                            periodSeconds: 10
+                      volumes:
+                        - name: tmp
+                          emptyDir:
+                            sizeLimit: 2Gi
+
+              # Scraped by the platform's existing Prometheus. The `release:
+              # prometheus` label is what its PodMonitor selector requires -
+              # without it the monitor object exists and is simply never read.
+              - apiVersion: monitoring.coreos.com/v1
+                kind: PodMonitor
+                metadata:
+                  name: fraud-detection-drift-exporter
+                  namespace: mlops
+                  labels:
+                    release: prometheus
+                    app.kubernetes.io/part-of: mlops-platform
+                    app.kubernetes.io/component: monitoring
+                spec:
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: fraud-detection-drift-exporter
+                  podMetricsEndpoints:
+                    - port: metrics
+                      path: /metrics
+                      interval: 60s
+      destination:
+        server: '{{.server}}'
+        namespace: mlops
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

@@ -1,0 +1,117 @@
+# Register the DAG with Kubeflow when it changes. Starts no training run.
+#
+# A DAG edit changes how the steps are wired, not what there is to learn: the
+# data is identical, so a model trained by a rearranged DAG is the same model.
+# Training on a pipeline edit used to be the behaviour here and it was both
+# expensive and wrong-looking - fetch-dataset is uncached so the dataset
+# re-downloaded, train-model cache-hit so nothing new was registered, and
+# publish-model then failed against the already-published version. A cosmetic
+# commit cost a full download and a red run.
+#
+# So this workflow does the half that is useful: it compiles the DAG, proves it
+# compiles, and registers it as a pipeline version in Kubeflow. Deciding to
+# spend a training run stays a dispatch of train.yml.
+#
+# Self-hosted runners, for the same reason as train.yml: the Kubeflow Pipelines
+# API is a ClusterIP service.
+
+name: pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # The DAG itself. Deliberately NOT `pipelines/**`: that directory also
+      # holds image.txt and image-source-sha.txt, which build-images.yml
+      # writes, and re-registering on a digest change is handled there, where
+      # the new digest is already in hand.
+      - 'pipelines/fraud_detection.py'
+      - '.github/workflows/pipeline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  # Serialised against itself. Two uploads racing would both check for an
+  # existing version name, both miss, and both create one.
+  group: pipeline-register
+  cancel-in-progress: false
+
+env:
+  KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+
+jobs:
+  register:
+    runs-on: platform-runners
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Assume the CI role
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          role-session-name: mlops-pipeline-${{ github.run_id }}
+
+      - name: Check Kubeflow Pipelines is reachable
+        run: |
+          set -euo pipefail
+          if ! curl -sS --max-time 15 -o /dev/null "${KFP_ENDPOINT}/apis/v2beta1/healthz"; then
+            echo "::error::cannot reach Kubeflow Pipelines at ${KFP_ENDPOINT}"
+            echo "Either the MLOps platform is not deployed yet, or this runner"
+            echo "cannot reach the cluster network. See train.yml for the same check."
+            exit 1
+          fi
+          echo "Kubeflow Pipelines is reachable"
+
+      - name: Resolve the pinned pipeline image
+        id: image
+        run: |
+          set -euo pipefail
+          IMAGE="$(python3 scripts/pin-images.py --print pipeline)"
+          if [[ "$IMAGE" != *@sha256:* ]]; then
+            echo "::error::pipeline image is not digest-pinned: ${IMAGE}"
+            echo "::error::run build-images.yml first"
+            exit 1
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install the KFP SDK
+        run: python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
+
+      # Compiling is itself the validation a DAG change needs. A broken DAG
+      # fails here, in seconds, instead of on the next real training run.
+      # Compiled WITH the parameter defaults a registered version should carry,
+      # so the Kubeflow form arrives filled in and a run is one click. The
+      # dataset md5 comes from the pointer in this commit; the commit is this
+      # commit. Both are facts a checkout knows and the UI cannot.
+      - name: Compile the pipeline
+        env:
+          PIPELINE_IMAGE: ${{ steps.image.outputs.image }}
+          PIPELINE_OUT: /tmp/fraud_detection.yaml
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          DEFAULT_DATASET_MD5="$(python3 scripts/submit-run.py --print-dataset-md5)" \
+            python3 pipelines/fraud_detection.py
+
+      - name: Register the version
+        run: |
+          set -euo pipefail
+          python3 scripts/upload-pipeline.py \
+            --spec /tmp/fraud_detection.yaml \
+            --endpoint "$KFP_ENDPOINT" \
+            --git-sha "$GITHUB_SHA" \
+            --image "${{ steps.image.outputs.image }}"
+
+          {
+            echo "### Pipeline version registered"
+            echo
+            echo "No training run was started. To train this DAG:"
+            echo
+            echo '```'
+            echo "gh workflow run train.yml --ref ${GITHUB_SHA::12}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

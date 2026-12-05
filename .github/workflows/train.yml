@@ -1,0 +1,275 @@
+# Start a training run when the dataset version changes.
+#
+# This is the step that turns a commit into a pipeline run. Nothing else does.
+# The ingestion worker's job ends at `git push`; it never contacts Kubeflow,
+# holds no Kubeflow credentials, and has no network path to the pipelines API.
+# That separation is the design, not an accident of it:
+#
+#   * The commit is the trigger, so every model traces to a diff a human can
+#     read - a ~200 byte change to a .dvc pointer, old hash to new hash.
+#   * A bad batch is undone with `git revert`, which is another commit, which
+#     starts another run. Nobody has to remember which run to re-execute.
+#   * A human editing the pointer by hand is indistinguishable from the worker
+#     doing it, so a manual retrain takes the same path as an automated one.
+#
+# Self-hosted runners are required here, for a reason unrelated to the build:
+# the Kubeflow Pipelines API is a ClusterIP service. A GitHub-hosted runner
+# could not reach it without exposing that API publicly.
+
+name: train
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # The pointer file. This is the whole trigger - a NEW DATASET is the only
+      # thing that warrants spending a training run automatically.
+      #
+      # `pipelines/**` and this workflow were triggers once, on the reasoning
+      # that a DAG change should be exercised rather than wait for the next
+      # dataset. Removed, for three reasons:
+      #
+      #   * Editing the DAG produces no new thing to learn. The data is
+      #     identical, so the model would be identical.
+      #   * It made every cosmetic edit expensive AND red. fetch-dataset is
+      #     uncached so the dataset re-downloads; train-model cache-hits so no
+      #     new version is registered; publish-model then re-runs against the
+      #     reused lineage and fails the immutability guard. A comment change
+      #     cost a full download and a failed run.
+      #   * It is where iteration happens. Fixing YAML or a DAG typo takes
+      #     several commits, and each one started a run.
+      #
+      # A DAG change is not unvalidated, it is handled by pipeline.yml: that
+      # workflow compiles it - which is the validation a DAG edit needs - and
+      # registers the result as a Kubeflow pipeline version, without spending a
+      # run. Dispatch this workflow by hand to train one deliberately.
+      - 'applications/fraud-detection/data/raw/*.dvc'
+  workflow_dispatch:
+    inputs:
+      dataset_md5:
+        description: 'Override the dataset hash (default: read from the pointer)'
+        required: false
+      n_estimators:
+        description: 'RandomForest trees'
+        required: false
+        default: '200'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  # Serialised. Two concurrent runs would register two model versions from
+  # different datasets seconds apart, and the InferenceService pin would then
+  # be ambiguous.
+  group: train
+  cancel-in-progress: false
+
+env:
+  # In-cluster address, reachable because the runners are in this cluster AND
+  # because kustomize/kubeflow/networkpolicy.yaml has an allow-ci-runners
+  # policy admitting the arc-runners namespace to ml-pipeline.
+  KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+
+jobs:
+  submit:
+    runs-on: platform-runners
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Assume the CI role
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          # Defaulted rather than required. The region is not a secret, and
+          # the platform already fixes it in terraform.tfvars - so a
+          # repository variable here would be a second source of truth that
+          # can disagree, plus one more thing to forget on setup. Set
+          # vars.AWS_REGION only to deploy somewhere other than the default.
+          #
+          # The MANIFESTS do not do this: they read the region from a label
+          # on the ArgoCD cluster Secret, so they follow whatever the cluster
+          # actually is. Only CI carries the fallback.
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          role-session-name: mlops-train-${{ github.run_id }}
+
+      # Kubeflow Pipelines is a ClusterIP service deployed at wave 3 of the
+      # MLOps app-of-apps. Before that exists, the submit step fails with a
+      # connection timeout that looks like a network problem rather than a
+      # missing deployment.
+      - name: Check Kubeflow Pipelines is reachable
+        run: |
+          set -euo pipefail
+          if ! curl -sS --max-time 15 -o /dev/null "${KFP_ENDPOINT}/apis/v2beta1/healthz"; then
+            echo "::error::cannot reach Kubeflow Pipelines at ${KFP_ENDPOINT}"
+            echo ""
+            echo "Either the MLOps platform is not deployed yet, or this runner"
+            echo "cannot reach the cluster network. Check:"
+            echo ""
+            echo "  kubectl get pods -n kubeflow"
+            echo "  kubectl get applicationset -n argocd | grep kubeflow"
+            echo ""
+            echo "The runners must also be admitted by the NetworkPolicy in"
+            echo "kustomize/kubeflow/networkpolicy.yaml (allow-ci-runners)."
+            exit 1
+          fi
+          echo "Kubeflow Pipelines is reachable"
+
+      - name: Resolve the pinned pipeline image
+        id: image
+        run: |
+          set -euo pipefail
+          # The digest build-images.yml committed. Read from the repository
+          # rather than rebuilt here: the pipeline must run the image that was
+          # published and pinned, not one this job happens to produce.
+          IMAGE="$(python3 scripts/pin-images.py --print pipeline)"
+          if [[ "$IMAGE" != *@sha256:* ]]; then
+            echo "::error::pipeline image is not digest-pinned: ${IMAGE}"
+            echo "::error::run build-images.yml first"
+            exit 1
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      # The digest proves which image will run. This proves that image contains
+      # the code this run will be TAGGED with.
+      #
+      # These diverge in a specific, easy case: push a change under src/, then
+      # dispatch train.yml before build-images.yml has finished and pushed its
+      # pin commit. The run succeeds, trains with the PREVIOUS image, and bakes
+      # the NEW commit into git_sha - a model whose recorded provenance names
+      # code that never ran.
+      #
+      # The image_source_sha tag would record the truth and lineage_consistent
+      # would read `false`, so it is detectable after the fact. Refusing up
+      # front is better than registering a model and labelling it suspect.
+      #
+      # The input paths come from pin-images.py so this does not become a third
+      # hand-maintained copy of the Dockerfile's COPY set; a test asserts that
+      # list matches build-images.yml's paths-filter.
+      - name: Check the pinned image contains this commit's code
+        run: |
+          set -euo pipefail
+          # Two sources for the same fact, in order of trust.
+          #
+          #   1. IMAGE_SOURCE_SHA baked into the image. This is the artifact's
+          #      own account of itself and cannot be stale with respect to the
+          #      artifact.
+          #   2. pipelines/image-source-sha.txt, a record in git. Reviewable in
+          #      a diff, but editable and capable of going stale.
+          #
+          # The baked value wins. A disagreement means the committed pin and
+          # the pushed image are out of step, which is exactly the condition
+          # this step exists to catch, so it fails rather than picking one.
+          FILE_SHA="$(python3 scripts/pin-images.py --print-source-sha 2>/dev/null || true)"
+          BAKED_SHA="$(python3 scripts/image-source-sha.py "${{ steps.image.outputs.image }}" 2>/dev/null || true)"
+
+          if [[ -n "$BAKED_SHA" && "$BAKED_SHA" != "unknown" ]]; then
+            SOURCE_SHA="$BAKED_SHA"
+            echo "image reports it was built from ${BAKED_SHA:0:12}"
+            if [[ -n "$FILE_SHA" && "$FILE_SHA" != "$BAKED_SHA" ]]; then
+              echo "::error::the committed pin and the pushed image disagree"
+              echo "  image says : ${BAKED_SHA:0:12}"
+              echo "  git says   : ${FILE_SHA:0:12}"
+              echo ""
+              echo "pipelines/image.txt and pipelines/image-source-sha.txt were"
+              echo "not written by the build that produced this image. Re-run"
+              echo "build-images.yml so the pin and the image match."
+              exit 1
+            fi
+          elif [[ -n "$FILE_SHA" ]]; then
+            SOURCE_SHA="$FILE_SHA"
+            echo "::warning::could not read IMAGE_SOURCE_SHA from the image; using the committed record"
+            echo "pinned image recorded as built from ${FILE_SHA:0:12}"
+          else
+            echo "::warning::no source commit available for the pinned pipeline image"
+            echo "Neither the image nor the repository records one. The image"
+            echo "predates this check; rebuild with build-images.yml to record"
+            echo "one. Proceeding without the guard."
+            exit 0
+          fi
+
+          if [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]; then
+            echo "same commit - image is current"
+            exit 0
+          fi
+
+          # Shallow clones have no path to the source commit.
+          if ! git cat-file -e "${SOURCE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --quiet --depth=100 origin "$SOURCE_SHA" 2>/dev/null || true
+          fi
+          if ! git cat-file -e "${SOURCE_SHA}^{commit}" 2>/dev/null; then
+            echo "::warning::${SOURCE_SHA:0:12} is not reachable in this checkout"
+            echo "Cannot compare; proceeding without the guard."
+            exit 0
+          fi
+
+          mapfile -t INPUTS < <(python3 scripts/pin-images.py --print-inputs pipeline)
+          CHANGED="$(git diff --name-only "$SOURCE_SHA" "$GITHUB_SHA" -- "${INPUTS[@]}")"
+
+          if [[ -n "$CHANGED" ]]; then
+            echo "::error::the pinned pipeline image does not contain this commit's code"
+            echo ""
+            echo "Image built from : ${SOURCE_SHA:0:12}"
+            echo "This run tags    : ${GITHUB_SHA:0:12}"
+            echo ""
+            echo "Changed since the image was built:"
+            echo "$CHANGED" | sed 's/^/  /'
+            echo ""
+            echo "Training now would run the OLD code and record the NEW commit."
+            echo "Wait for build-images.yml to finish and push its pin commit,"
+            echo "then re-run this workflow against that commit."
+            exit 1
+          fi
+          echo "no pipeline inputs changed since the image was built - safe"
+
+      - name: Install the KFP SDK
+        # Pinned to the deployed Kubeflow Pipelines version: a newer SDK can
+        # emit a pipeline spec the server rejects.
+        run: python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
+
+      # Compiled once, with the parameter defaults a registered version should
+      # carry, and used for both the registration and the run below. The run
+      # passes dataset_md5 explicitly, so that default is inert for it - but
+      # compiling twice would mean two specs that could differ. GIT_SHA is
+      # not a parameter at all: it is a literal this compile bakes in.
+      - name: Compile the pipeline
+        id: compile
+        env:
+          PIPELINE_IMAGE: ${{ steps.image.outputs.image }}
+          PIPELINE_OUT: /tmp/fraud_detection.yaml
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          MD5="$(python3 scripts/submit-run.py --print-dataset-md5)"
+          echo "dataset_md5=${MD5}" >> "$GITHUB_OUTPUT"
+          DEFAULT_DATASET_MD5="$MD5" python3 pipelines/fraud_detection.py
+
+      # A registered version carries the dataset md5 and the commit as its
+      # parameter defaults, so a run from the Kubeflow UI is one click. If the
+      # submit below fails - a KFP hiccup, a quota - the UI is where someone
+      # goes to retry by hand, and that is exactly the moment it must not be
+      # offering yesterday's dataset. Registering first means the fallback is
+      # ready before it is needed.
+      #
+      # continue-on-error, because registration is a convenience and must not
+      # fail the training this workflow exists to do. It sits after the
+      # image-currency check, so a stale pairing is never registered.
+      - name: Register the pipeline version
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 scripts/upload-pipeline.py \
+            --spec /tmp/fraud_detection.yaml \
+            --endpoint "$KFP_ENDPOINT" \
+            --git-sha "$GITHUB_SHA" \
+            --image "${{ steps.image.outputs.image }}"
+
+      - name: Submit the run
+        run: |
+          set -euo pipefail
+          python3 scripts/submit-run.py \
+            --spec /tmp/fraud_detection.yaml \
+            --endpoint "$KFP_ENDPOINT" \
+            --git-sha "$GITHUB_SHA" \
+            --n-estimators "${{ github.event.inputs.n_estimators || '200' }}" \
+            ${{ github.event.inputs.dataset_md5 && format('--dataset-md5 {0}', github.event.inputs.dataset_md5) || '' }}

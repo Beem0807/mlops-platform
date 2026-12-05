@@ -1,0 +1,323 @@
+# Build and publish the three application images, then pin them by digest.
+#
+# Runs on the platform's self-hosted runner scale set, because the build needs
+# the rootless BuildKit sidecar that lives in the runner pod.
+#
+# Buildx with the REMOTE driver, pointed at that sidecar.
+#
+#   The default `docker` driver needs a Docker daemon, which on a Kubernetes
+#   runner means either a mounted /var/run/docker.sock or containerMode: dind.
+#   Both are root-equivalent access to the node, on a runner that executes
+#   pull-request code. The platform's scale set deliberately provides neither -
+#   it runs rootless buildkitd on tcp://localhost:1234 instead, and exports
+#   BUILDKIT_HOST into the runner container.
+#
+#   The remote driver talks to exactly that. No privilege, no socket, and the
+#   same docker/build-push-action the platform repository already uses for its
+#   demo app - so one build convention across both repositories.
+#
+#   buildctl would also work, but the runner image
+#   (ghcr.io/actions/actions-runner) ships neither buildctl nor the docker CLI,
+#   so it would have to be installed first. setup-buildx-action brings its own.
+#
+# AWS credentials come from GitHub's OIDC identity provider. The provider and
+# the role already exist in the account - see Prerequisites in the README - so
+# this workflow needs only the role ARN. Nothing durable is stored in GitHub.
+
+name: build-images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'applications/fraud-detection/src/**'
+      - 'applications/fraud-detection/requirements/**'
+      - 'applications/fraud-detection/docker/**'
+      - '.github/workflows/build-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write    # to commit the digest pins back
+  id-token: write    # required to request the OIDC token
+
+concurrency:
+  # One build per branch. Two concurrent runs would both try to commit digest
+  # pins and one push would be rejected.
+  group: build-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_DIR: applications/fraud-detection
+
+jobs:
+  build:
+    runs-on: platform-runners
+    steps:
+      - uses: actions/checkout@v5
+
+      # Which images actually need rebuilding.
+      #
+      # Without this, any change under src/ rebuilds all three. That is not
+      # just wasted minutes: an image config carries a `created` timestamp, so
+      # a rebuild of unchanged source still produces a NEW digest. All three
+      # pins would change, the commit would touch all three manifests, and
+      # ArgoCD would roll the predictor and the ingestion job because someone
+      # edited a drift threshold.
+      #
+      # The filters below mirror the COPY lines in each Dockerfile exactly. If
+      # a Dockerfile's COPY set changes, the matching filter has to change too
+      # - they are two statements of the same fact, and the drift between them
+      # would be silent.
+      - name: Detect which images changed
+        id: changed
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            pipeline:
+              - 'applications/fraud-detection/docker/pipeline.Dockerfile'
+              - 'applications/fraud-detection/requirements/pipeline.txt'
+              - 'applications/fraud-detection/src/training/**'
+              # shared with ingestion
+              - 'applications/fraud-detection/src/preprocessing/**'
+              - 'applications/fraud-detection/requirements/dvc.txt'
+              # shared with all three
+              - 'applications/fraud-detection/src/common/**'
+              - 'applications/fraud-detection/src/__init__.py'
+              - 'applications/fraud-detection/requirements/common.txt'
+            ingestion:
+              - 'applications/fraud-detection/docker/ingestion.Dockerfile'
+              - 'applications/fraud-detection/requirements/ingestion.txt'
+              - 'applications/fraud-detection/src/ingestion/**'
+              - 'applications/fraud-detection/src/preprocessing/**'
+              - 'applications/fraud-detection/requirements/dvc.txt'
+              - 'applications/fraud-detection/src/common/**'
+              - 'applications/fraud-detection/src/__init__.py'
+              - 'applications/fraud-detection/requirements/common.txt'
+            monitoring:
+              - 'applications/fraud-detection/docker/monitoring.Dockerfile'
+              - 'applications/fraud-detection/requirements/monitoring.txt'
+              - 'applications/fraud-detection/src/monitoring/**'
+              - 'applications/fraud-detection/src/common/**'
+              - 'applications/fraud-detection/src/__init__.py'
+              - 'applications/fraud-detection/requirements/common.txt'
+
+      - name: Report the plan
+        env:
+          P: ${{ steps.changed.outputs.pipeline }}
+          I: ${{ steps.changed.outputs.ingestion }}
+          M: ${{ steps.changed.outputs.monitoring }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Images to build"
+            echo
+            echo "| image | rebuilding |"
+            echo "|-------|-----------|"
+            echo "| pipeline   | ${P} |"
+            echo "| ingestion  | ${I} |"
+            echo "| monitoring | ${M} |"
+            [[ "$FORCE" == "true" ]] && echo && echo "workflow_dispatch: building all three regardless."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FORCE" != "true" && "$P" != "true" && "$I" != "true" && "$M" != "true" ]]; then
+            echo "::notice::no image inputs changed - nothing to build"
+          fi
+
+      - name: Assume the CI role
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          # Defaulted rather than required. The region is not a secret, and
+          # the platform already fixes it in terraform.tfvars - so a
+          # repository variable here would be a second source of truth that
+          # can disagree, plus one more thing to forget on setup. Set
+          # vars.AWS_REGION only to deploy somewhere other than the default.
+          #
+          # The MANIFESTS do not do this: they read the region from a label
+          # on the ArgoCD cluster Secret, so they follow whatever the cluster
+          # actually is. Only CI carries the fallback.
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          # Named so a CloudTrail entry identifies the workflow run.
+          role-session-name: mlops-build-${{ github.run_id }}
+
+      # The ECR repositories are created by CROSSPLANE, at wave 1 of the MLOps
+      # app-of-apps - not by this workflow and not by Terraform. On a cluster
+      # where the MLOps platform has not been applied yet they do not exist,
+      # and `docker push` fails with a bare "repository does not exist" that
+      # names neither the cause nor the fix.
+      #
+      # Checked up front so the failure explains itself.
+      - name: Check the ECR repositories exist
+        run: |
+          set -euo pipefail
+          missing=()
+          for image in pipeline ingestion monitoring; do
+            repo="fraud-detection-${image}"
+            aws ecr describe-repositories --repository-names "$repo" >/dev/null 2>&1 \
+              || missing+=("$repo")
+          done
+
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error::ECR repositories do not exist: ${missing[*]}"
+            echo ""
+            echo "These are provisioned by Crossplane from gitops/crossplane/ecr.yaml"
+            echo "when the MLOps platform is deployed. In the EKS platform repository:"
+            echo ""
+            echo "  kubectl apply -f optional/mlops/mlops-project.yaml"
+            echo "  kubectl apply -f optional/mlops/mlops-platform.yaml"
+            echo "  kubectl get managed            # wait for the Repository resources"
+            echo ""
+            echo "Then re-run this workflow. A first push before the platform is"
+            echo "deployed is expected to land here."
+            exit 1
+          fi
+          echo "all three repositories present"
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Point buildx at the rootless BuildKit sidecar
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: remote
+          # BUILDKIT_HOST is set in the runner container by the scale set, but
+          # it is written out here too: the endpoint is the one thing this
+          # workflow cannot discover, and a silent fallback to the docker
+          # driver would fail confusingly with "cannot connect to the Docker
+          # daemon" instead of naming the sidecar.
+          endpoint: ${{ env.BUILDKIT_HOST || 'tcp://localhost:1234' }}
+
+      # The tag is the short commit SHA, so a tag traces to a commit. The
+      # DIGEST is what gets written into the manifests: a tag can be moved, a
+      # digest cannot. Nothing in this repository references :latest.
+      - name: Compute the tag
+        id: tag
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push - pipeline
+        id: pipeline
+        if: steps.changed.outputs.pipeline == 'true' || github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.APP_DIR }}
+          file: ${{ env.APP_DIR }}/docker/pipeline.Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/fraud-detection-pipeline:${{ steps.tag.outputs.tag }}
+          provenance: false
+          # Baked into the image as IMAGE_SOURCE_SHA. The full sha, not
+          # the short tag: a tag can be moved, and the guard in train.yml
+          # compares commits.
+          build-args: |
+            SOURCE_SHA=${{ github.sha }}
+
+      - name: Build and push - ingestion
+        id: ingestion
+        if: steps.changed.outputs.ingestion == 'true' || github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.APP_DIR }}
+          file: ${{ env.APP_DIR }}/docker/ingestion.Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/fraud-detection-ingestion:${{ steps.tag.outputs.tag }}
+          provenance: false
+          # Baked into the image as IMAGE_SOURCE_SHA. The full sha, not
+          # the short tag: a tag can be moved, and the guard in train.yml
+          # compares commits.
+          build-args: |
+            SOURCE_SHA=${{ github.sha }}
+
+      - name: Build and push - monitoring
+        id: monitoring
+        if: steps.changed.outputs.monitoring == 'true' || github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.APP_DIR }}
+          file: ${{ env.APP_DIR }}/docker/monitoring.Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/fraud-detection-monitoring:${{ steps.tag.outputs.tag }}
+          provenance: false
+          # Baked into the image as IMAGE_SOURCE_SHA. The full sha, not
+          # the short tag: a tag can be moved, and the guard in train.yml
+          # compares commits.
+          build-args: |
+            SOURCE_SHA=${{ github.sha }}
+
+      # Only the images that were actually built. A skipped step's `digest`
+      # output is empty, so passing it unconditionally would try to pin an
+      # image to "<registry>/<repo>@" - pin-images.py rejects a non-digest
+      # reference, but not building the argument at all is clearer.
+      - name: Pin the digests into the manifests
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          PIPELINE_DIGEST: ${{ steps.pipeline.outputs.digest }}
+          INGESTION_DIGEST: ${{ steps.ingestion.outputs.digest }}
+          MONITORING_DIGEST: ${{ steps.monitoring.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          # --source-sha travels with the pipeline pin and only with it: the
+          # digest says what will run, the source sha says what it was built
+          # from. train.yml compares the two before submitting, so a run cannot
+          # silently execute code older than the commit it will be tagged with.
+          [[ -n "$PIPELINE_DIGEST"   ]] && ARGS+=(--pipeline   "${REGISTRY}/fraud-detection-pipeline@${PIPELINE_DIGEST}" --source-sha "$GITHUB_SHA")
+          [[ -n "$INGESTION_DIGEST"  ]] && ARGS+=(--ingestion  "${REGISTRY}/fraud-detection-ingestion@${INGESTION_DIGEST}")
+          [[ -n "$MONITORING_DIGEST" ]] && ARGS+=(--monitoring "${REGISTRY}/fraud-detection-monitoring@${MONITORING_DIGEST}")
+
+          if [[ ${#ARGS[@]} -eq 0 ]]; then
+            echo "nothing was built - no pins to update"
+            exit 0
+          fi
+          python3 scripts/pin-images.py "${ARGS[@]}"
+
+      # The registered pipeline pairs a DAG commit with an image digest. A
+      # rebuild changes the digest, so the newest registered version would
+      # otherwise keep naming the previous image - and someone creating a run
+      # from the Kubeflow UI would silently get the old one.
+      #
+      # Registering here rather than letting pipeline.yml do it: the new digest
+      # is already in hand, and the pin commit below is pushed with
+      # GITHUB_TOKEN, which starts no workflow.
+      - name: Re-register the pipeline on the new image
+        if: steps.pipeline.outputs.digest != ''
+        # Registration is a convenience; pinning the digest is not. Without
+        # this, an upload failure would abort the job before "Commit the pins"
+        # and leave an image pushed to ECR but referenced by nothing.
+        continue-on-error: true
+        env:
+          KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+          IMAGE: ${{ steps.ecr.outputs.registry }}/fraud-detection-pipeline@${{ steps.pipeline.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if ! curl -sS --max-time 15 -o /dev/null "${KFP_ENDPOINT}/apis/v2beta1/healthz"; then
+            echo "::warning::Kubeflow Pipelines is not reachable; skipping registration"
+            echo "The image is built and will be pinned. Register the DAG against"
+            echo "it later by dispatching pipeline.yml."
+            exit 0
+          fi
+          python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
+          MD5="$(python3 scripts/submit-run.py --print-dataset-md5)"
+          DEFAULT_DATASET_MD5="$MD5" GIT_SHA="$GITHUB_SHA" \
+          PIPELINE_IMAGE="$IMAGE" PIPELINE_OUT=/tmp/fraud_detection.yaml \
+            python3 pipelines/fraud_detection.py
+          python3 scripts/upload-pipeline.py \
+            --spec /tmp/fraud_detection.yaml \
+            --endpoint "$KFP_ENDPOINT" \
+            --git-sha "$GITHUB_SHA" \
+            --image "$IMAGE"
+
+      - name: Commit the pins
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "no manifest changes - digests already current"
+            exit 0
+          fi
+          git config user.name "mlops-ci"
+          git config user.email "mlops-ci@users.noreply.github.com"
+          git add -A
+          # No [skip ci]: this commit changes gitops manifests, which ArgoCD
+          # acts on, not a workflow. This workflow's path filters exclude
+          # gitops/, so committing does not retrigger it.
+          git commit -m "ci: pin image digests for ${GITHUB_SHA::12}"
+          git push

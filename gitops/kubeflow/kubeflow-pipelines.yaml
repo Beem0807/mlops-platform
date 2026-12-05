@@ -1,0 +1,146 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kubeflow-pipelines
+  namespace: argocd
+  annotations:
+    # Wave 3: the artifacts bucket (wave 1) must exist before the API server
+    # starts writing to it.
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kubeflow-pipelines
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          region: '{{index .metadata.labels "region"}}'
+          # Read/write - KFP writes run artifacts and reads them back.
+          pipelineRoleArn: '{{index .metadata.annotations "mlops-pipeline-role-arn"}}'
+  template:
+    metadata:
+      name: 'mlops-kubeflow-pipelines-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kubeflow-pipelines
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/mlops-platform.git
+        targetRevision: main
+        # The Kustomize overlay lives outside gitops/ deliberately. This
+        # Application's parent syncs `path: gitops` with directory.recurse,
+        # which globs every *.yaml and applies it verbatim - so a
+        # kustomization.yaml placed there would be submitted to the API server
+        # as a manifest and rejected. Same reason charts live outside it.
+        path: kustomize/kubeflow
+        kustomize:
+          # Inline patches, supported by ArgoCD since 2.9.
+          #
+          # These exist here rather than in the overlay because they are the
+          # cluster-specific half: a static kustomization.yaml cannot be
+          # templated, but an ApplicationSet can template this block from the
+          # ArgoCD cluster Secret. That is what keeps the AWS account ID and
+          # region out of this repository entirely.
+          patches:
+            # ── Region for the KFP driver and launcher ──────────────────────
+            # The overlay writes PLACEHOLDER_REGION; this replaces the whole
+            # providers block. Without a real region the S3 client cannot
+            # resolve an endpoint and every artifact write fails.
+            - target:
+                kind: ConfigMap
+                name: kfp-launcher
+              patch: |-
+                - op: replace
+                  path: /data/providers
+                  value: |
+                    s3:
+                      default:
+                        endpoint: s3.amazonaws.com
+                        disableSSL: false
+                        forcePathStyle: false
+                        region: {{ .values.region }}
+                        credentials:
+                          fromEnv: true
+
+            # ── IRSA on the six ServiceAccounts that touch S3 ───────────────
+            # KFP creates sixteen. The other ten - mysql, metadata-grpc-server,
+            # the signing-key init job and friends - never call AWS and are
+            # deliberately left unannotated: the annotation is the actual
+            # grant, so an unannotated pod receives no credentials even though
+            # the role's namespace-wildcard trust policy would permit it.
+            #
+            # add rather than replace: the base sets no annotations map on
+            # these, so `replace` on a missing path fails the patch.
+            - target:
+                kind: ServiceAccount
+                name: ml-pipeline
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+            - target:
+                kind: ServiceAccount
+                name: ml-pipeline-ui
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+            # The ServiceAccount every pipeline *step* pod runs under. Without
+            # this, components fail on artifact upload while the KFP UI itself
+            # looks healthy.
+            - target:
+                kind: ServiceAccount
+                name: pipeline-runner
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+            # The Argo workflow controller writes step artifacts itself,
+            # through its own artifactRepository config.
+            - target:
+                kind: ServiceAccount
+                name: argo
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+            - target:
+                kind: ServiceAccount
+                name: kubeflow-pipelines-cache
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+            - target:
+                kind: ServiceAccount
+                name: ml-pipeline-visualizationserver
+              patch: |-
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+      destination:
+        server: '{{.server}}'
+        namespace: kubeflow
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+          # KFP's manifests include CRDs and a large set of RBAC; applying in
+          # dependency order avoids transient failures on a first sync.
+          - CreateNamespace=false

@@ -1,0 +1,201 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-mlflow
+  namespace: argocd
+  annotations:
+    # Wave 3: PostgreSQL (wave 1) must be accepting connections and the
+    # artifacts bucket (wave 1) must exist.
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: mlflow
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # Read/write role - MLflow writes artifacts and reads them back.
+          pipelineRoleArn: '{{index .metadata.annotations "mlops-pipeline-role-arn"}}'
+  template:
+    metadata:
+      name: 'mlops-mlflow-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: mlflow
+    spec:
+      project: mlops
+      source:
+        # community-charts/mlflow rather than MLflow's own chart.
+        #
+        # MLflow does publish an official chart (oci://ghcr.io/mlflow/charts/mlflow),
+        # and it is the better chart - but it pairs with ghcr.io/mlflow/mlflow,
+        # which is built from a single `pip install mlflow==$VERSION` and ships
+        # neither psycopg2 nor boto3. Those live in MLflow's `db` and `extras`
+        # pip extras, not its core dependencies: SQLAlchemy and alembic are core,
+        # the PostgreSQL driver is not. The official chart offers no hook to
+        # install them, so using it means either building an image or pairing it
+        # with a third-party image nobody tests that combination against.
+        #
+        # This chart ships with burakince/mlflow, which carries the drivers, and
+        # exposes backendStore.postgres and artifactRoot.s3 as first-class
+        # values rather than hand-assembled URIs. Chart and image are maintained
+        # together.
+        repoURL: https://community-charts.github.io/helm-charts
+        chart: mlflow
+        targetRevision: 1.11.7
+        helm:
+          releaseName: mlflow
+          values: |
+            replicaCount: 1
+
+            image:
+              repository: burakince/mlflow
+              # Pinned by digest, not tag. The chart supports both; a digest is
+              # what makes the pull genuinely immutable, since a tag can be
+              # repointed at a new build.
+              #
+              # Resolve a new one with:
+              #   docker buildx imagetools inspect burakince/mlflow:<tag>
+              digest: "sha256:ab4b566644b90f00f7baf024ab4255e8219a6eeb530f34dd996fd0b0769c5fe1"
+              pullPolicy: IfNotPresent
+
+            # ── Backend store ───────────────────────────────────────────────
+            # The in-cluster PostgreSQL from gitops/postgres/, not the chart's
+            # bundled one - which is disabled below and, notably, points at
+            # bitnamilegacy/postgresql, the frozen mirror Bitnami left behind
+            # after moving versioned images to a paid tier.
+            backendStore:
+              # Run `mlflow db upgrade` as an init container before the server
+              # starts. Without it the first start races its own schema
+              # creation, and an upgrade silently runs against an old schema.
+              databaseMigration: true
+              # Block startup until PostgreSQL answers, rather than crash-looping
+              # while it initialises.
+              databaseConnectionCheck: true
+              postgres:
+                enabled: true
+                host: mlops-postgres.mlops-system.svc.cluster.local
+                port: 5432
+                database: mlflow
+                driver: psycopg2
+              # Credentials come from the Secret External Secrets generated for
+              # PostgreSQL - never from these values, so no password is in Git.
+              # The ExternalSecret templates in a literal `username` alongside
+              # the generated `password` precisely because this chart expects
+              # both keys.
+              existingDatabaseSecret:
+                name: mlops-postgres
+                usernameKey: username
+                passwordKey: password
+
+            # The chart can deploy its own PostgreSQL. Disabled - this platform
+            # runs one it controls, with a pinned image and a gp3 PVC.
+            postgresql:
+              enabled: false
+
+            # ── Artifact store ──────────────────────────────────────────────
+            artifactRoot:
+              # Artifacts are proxied through the tracking server rather than
+              # written directly by clients. That is what lets pipeline steps
+              # (mlops-pipeline, read/write) and the KServe storage-initializer
+              # (mlops-serving, read-only) reach the same artifacts under
+              # different IAM roles, and keeps S3 credentials out of client
+              # environments entirely.
+              proxiedArtifactStorage: true
+              s3:
+                enabled: true
+                bucket: nabeem-fraud-detection-artifacts
+                path: mlflow
+                # awsAccessKeyId and awsSecretAccessKey are deliberately unset.
+                # The chart's own documentation offers them *or* a role-arn
+                # annotation on the ServiceAccount; this platform uses the
+                # latter, so boto3 resolves credentials through the AWS SDK
+                # default chain and no static key exists anywhere.
+                awsAccessKeyId: ""
+                awsSecretAccessKey: ""
+
+            # ── Identity ────────────────────────────────────────────────────
+            serviceAccount:
+              create: true
+              name: mlflow
+              annotations:
+                eks.amazonaws.com/role-arn: '{{ .values.pipelineRoleArn }}'
+
+            # ── Exposure ────────────────────────────────────────────────────
+            # ClusterIP with no Ingress. MLflow has no authentication in this
+            # MVP, so it is reached by `kubectl port-forward` only.
+            #
+            # Worth stating because it is a common and expensive assumption:
+            # Kubeflow's authentication does NOT protect MLflow. They are
+            # separate services with separate (absent) auth, and securing one
+            # does nothing for the other.
+            service:
+              type: ClusterIP
+              port: 5000
+
+            ingress:
+              enabled: false
+
+            # ── Placement and limits ────────────────────────────────────────
+            nodeSelector:
+              app: workload
+
+            tolerations:
+              - key: app
+                operator: Equal
+                value: workload
+                effect: NoSchedule
+
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: "1"
+                memory: 2Gi
+
+            podSecurityContext:
+              runAsNonRoot: true
+              fsGroup: 1000
+              seccompProfile:
+                type: RuntimeDefault
+
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                  - ALL
+
+            # ── Observability ───────────────────────────────────────────────
+            # Scraped by the EKS platform's existing Prometheus - no monitoring
+            # stack is deployed here. The chart places the ServiceMonitor in the
+            # monitoring namespace, which the mlops AppProject permits, and sets
+            # `release: prometheus` on it itself.
+            #
+            # Note the chart gates this template on
+            # `.Capabilities.APIVersions.Has "monitoring.coreos.com/v1"`, so it
+            # renders only when the Prometheus Operator CRDs already exist. They
+            # are installed by the EKS platform at its own sync wave 0, long
+            # before this. `helm template` without a cluster silently omits the
+            # ServiceMonitor for the same reason - so its absence from a local
+            # render is expected, not a misconfiguration.
+            serviceMonitor:
+              enabled: true
+              namespace: monitoring
+              interval: 30s
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
