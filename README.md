@@ -189,7 +189,7 @@ gitops/                         EVERYTHING DEPLOYED. ArgoCD syncs this path, rec
   keda/                         Ingestion identity + SQS ScaledJob     (waves 2, 3)
   mlflow/                       Tracking server + model registry       (wave 3)
   kubeflow/                     Points at the Kustomize overlay below  (wave 3)
-  kserve/                       CRDs and controller                    (waves 1, 2)
+  kserve/                       CRDs, controller, serving runtimes  (waves 1, 2, 3)
   monitoring/                   PrometheusRule + Grafana dashboard     (wave 22)
                                 -> gitops/monitoring/README.md documents every
                                    metric, alert and panel
@@ -568,7 +568,7 @@ the table says how.
 | cert-manager `v1.21.3` | **Done** — 48 resources |
 | PostgreSQL `17.6-alpine` + ESO-generated password | **Done** |
 | MLflow — community chart `1.11.7`, digest-pinned image | **Done** — 9 resources |
-| KServe `v0.21.0` — CRDs + `kserve-resources`, `Standard` mode | **Done** — 6 CRDs + 22 resources |
+| KServe `v0.21.0` — CRDs + `kserve-resources` + `kserve-runtime-configs`, `Standard` mode | **Done** — 6 CRDs + 22 resources + 14 ClusterServingRuntimes, of which only `kserve-sklearnserver` is selectable |
 | Kubeflow Pipelines `2.18.0` standalone — S3 via IRSA | **Done** — 78 resources, 28/28 render assertions pass against the ArgoCD-equivalent render |
 | NetworkPolicy fence on `kubeflow` | **Declared, not enforced** — default-deny plus 4 allows. Inert until the VPC CNI NetworkPolicy controller is enabled on the cluster (a deliberate two-step change in the platform) |
 | Ingestion — SQS event parsing | **Done** — 16/16 cases pass, including forged events, path traversal, and SNS/S3-notification shapes |
