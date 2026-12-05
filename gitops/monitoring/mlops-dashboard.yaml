@@ -1,0 +1,595 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-dashboard
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "22"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-dashboard-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-dashboard
+          values: |
+            resources:
+              # Picked up by the platform's existing Grafana sidecar, which
+              # watches for ConfigMaps labelled grafana_dashboard=1 in any
+              # namespace. No Grafana configuration changes, and no second
+              # Grafana.
+              #
+              # The dashboard leads with Amount drift rather than a grid of 29
+              # per-feature charts. 28 of the features are anonymised PCA
+              # components, so a panel naming one of them gives a viewer
+              # nothing to act on; they are shown as an aggregate instead.
+              - apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: mlops-fraud-detection-dashboard
+                  namespace: monitoring
+                  labels:
+                    grafana_dashboard: "1"
+                    app.kubernetes.io/part-of: mlops-platform
+                data:
+                  fraud-detection.json: |
+                    {
+                      "uid": "mlops-fraud-detection",
+                      "title": "MLOps - Fraud Detection",
+                      "tags": [
+                        "mlops",
+                        "fraud-detection",
+                        "drift",
+                        "kserve"
+                      ],
+                      "timezone": "browser",
+                      "schemaVersion": 38,
+                      "refresh": "1m",
+                      "time": {
+                        "from": "now-24h",
+                        "to": "now"
+                      },
+                      "panels": [
+                        {
+                          "type": "row",
+                          "title": "Model input drift",
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 0
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Dataset drifted",
+                          "gridPos": {
+                            "h": 5,
+                            "w": 6,
+                            "x": 0,
+                            "y": 1
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "fraud_dataset_drifted",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "mappings": [
+                                {
+                                  "options": {
+                                    "0": {
+                                      "text": "No",
+                                      "color": "green"
+                                    },
+                                    "1": {
+                                      "text": "YES",
+                                      "color": "red"
+                                    }
+                                  },
+                                  "type": "value"
+                                }
+                              ],
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "red",
+                                    "value": 1
+                                  }
+                                ]
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "textMode": "auto",
+                            "colorMode": "value",
+                            "graphMode": "none"
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Drifted features (of 29)",
+                          "gridPos": {
+                            "h": 5,
+                            "w": 6,
+                            "x": 6,
+                            "y": 1
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "fraud_drifted_columns",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "yellow",
+                                    "value": 2
+                                  },
+                                  {
+                                    "color": "red",
+                                    "value": 15
+                                  }
+                                ]
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "textMode": "auto",
+                            "colorMode": "value",
+                            "graphMode": "none"
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Report age",
+                          "gridPos": {
+                            "h": 5,
+                            "w": 6,
+                            "x": 12,
+                            "y": 1
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "time() - fraud_drift_last_success_timestamp_seconds",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "yellow",
+                                    "value": 1800
+                                  },
+                                  {
+                                    "color": "red",
+                                    "value": 3600
+                                  }
+                                ]
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "textMode": "auto",
+                            "colorMode": "value",
+                            "graphMode": "none"
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Rows in last comparison",
+                          "gridPos": {
+                            "h": 5,
+                            "w": 6,
+                            "x": 18,
+                            "y": 1
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "fraud_drift_current_rows",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "red",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "green",
+                                    "value": 200
+                                  }
+                                ]
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "textMode": "auto",
+                            "colorMode": "value",
+                            "graphMode": "none"
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Transaction Amount drift  (the actionable signal)",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 0,
+                            "y": 6
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "fraud_amount_drift_score",
+                              "legendFormat": "Amount  (normed Wasserstein)",
+                              "refId": "A"
+                            },
+                            {
+                              "expr": "fraud_drift_threshold",
+                              "legendFormat": "threshold",
+                              "refId": "B"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          },
+                          "description": "Amount is the only feature with real-world meaning - the other 28 are anonymous PCA components, so a drift report naming one of them cannot be acted on. This is the number to investigate."
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "PCA components, aggregated",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 12,
+                            "y": 6
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "fraud_pca_drift_share",
+                              "legendFormat": "share of 28 drifted",
+                              "refId": "A"
+                            },
+                            {
+                              "expr": "fraud_pca_drift_max",
+                              "legendFormat": "largest single score",
+                              "refId": "B"
+                            },
+                            {
+                              "expr": "fraud_drift_threshold",
+                              "legendFormat": "threshold",
+                              "refId": "C"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          },
+                          "description": "Deliberately an aggregate. The components are anonymised, so naming one is not useful; a broad shift across many of them usually means an upstream feature pipeline changed rather than a change in traffic."
+                        },
+                        {
+                          "type": "row",
+                          "title": "Dataset ingestion",
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 14
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Ingestion queue depth (as KEDA reads it)",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 0,
+                            "y": 15
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "max by (scaledObject) (keda_scaler_metrics_value{scaledObject=\"fraud-detection-ingestion\"})",
+                              "legendFormat": "messages",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          },
+                          "description": "KEDA's own reading of the SQS queue - the same number the autoscaler acts on. No CloudWatch exporter is deployed, so this is the only queue-depth metric in this Prometheus."
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Ingestion Jobs",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 12,
+                            "y": 15
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "sum(kube_job_status_succeeded{namespace=\"mlops-system\",job_name=~\"fraud-detection-ingestion.*\"})",
+                              "legendFormat": "succeeded",
+                              "refId": "A"
+                            },
+                            {
+                              "expr": "sum(kube_job_status_failed{namespace=\"mlops-system\",job_name=~\"fraud-detection-ingestion.*\"})",
+                              "legendFormat": "failed",
+                              "refId": "B"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          },
+                          "description": "A schema-invalid batch is NOT a failure here - the worker deletes those deliberately so they do not reach the DLQ. A failure means something transient did not recover."
+                        },
+                        {
+                          "type": "row",
+                          "title": "Serving",
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 23
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Predictor replicas available",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 0,
+                            "y": 24
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "kube_deployment_status_replicas_available{namespace=\"mlops\",deployment=~\"fraud-detection-predictor.*\"}",
+                              "legendFormat": "available",
+                              "refId": "A"
+                            },
+                            {
+                              "expr": "kube_deployment_spec_replicas{namespace=\"mlops\",deployment=~\"fraud-detection-predictor.*\"}",
+                              "legendFormat": "desired",
+                              "refId": "B"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Drift computation outcomes",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 12,
+                            "x": 12,
+                            "y": 24
+                          },
+                          "datasource": null,
+                          "targets": [
+                            {
+                              "expr": "sum by (outcome) (rate(fraud_drift_runs_total[30m]) * 1800)",
+                              "legendFormat": "{{ `{{outcome}}` }} per 30m",
+                              "refId": "A"
+                            }
+                          ],
+                          "fieldConfig": {
+                            "defaults": {
+                              "custom": {
+                                "lineWidth": 2,
+                                "fillOpacity": 8,
+                                "showPoints": "never"
+                              }
+                            },
+                            "overrides": []
+                          },
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom",
+                              "showLegend": true
+                            },
+                            "tooltip": {
+                              "mode": "multi",
+                              "sort": "desc"
+                            }
+                          },
+                          "description": "insufficient_data is not a failure: it means fewer than 200 rows of traffic in the window, so no comparison was made and the gauges were deliberately left untouched rather than published as zero."
+                        }
+                      ]
+                    }
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

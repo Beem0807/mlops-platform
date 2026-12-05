@@ -1,0 +1,39 @@
+# $patch: delete removes a resource contributed by the base.
+#
+# Five resources, all from third-party/seaweedfs/base. Artifacts go to S3, so
+# none of it is wanted - and leaving the Deployment would mean a 20 GiB PVC and
+# a running pod serving nothing.
+$patch: delete
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seaweedfs
+  namespace: kubeflow
+---
+$patch: delete
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+  namespace: kubeflow
+---
+$patch: delete
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seaweedfs
+  namespace: kubeflow
+---
+$patch: delete
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: seaweedfs-pvc
+  namespace: kubeflow
+---
+$patch: delete
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: seaweedfs
+  namespace: kubeflow

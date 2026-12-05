@@ -1,0 +1,158 @@
+# Network fence for the Kubeflow Pipelines namespace.
+#
+# ── Why this is the most important control in this repository ───────────────
+#
+# Standalone KFP has NO authentication. The platform-agnostic overlay is
+# single-user: the USERID_HEADER key in pipeline-install-config is inert
+# (upstream's own note says it "is only consumed by the multi-user overlay"),
+# there is no auth proxy, and the API is plain HTTP on ml-pipeline:8888.
+#
+# Kubernetes RBAC does not help. KFP's API is not the Kubernetes API, so a
+# ServiceAccount and Role govern who may port-forward or exec - not who may
+# upload a pipeline, trigger a run, or delete every experiment once they can
+# reach the Service.
+#
+# Without a policy, every pod in the cluster can do all of that, including
+# SimpleTimeService in the EKS platform's demo namespace. Access control is
+# network position, so network position is what has to be constrained.
+#
+# ╔══════════════════════════════════════════════════════════════════════════╗
+# ║  NOT ENFORCED BY DEFAULT.                                                ║
+# ║                                                                          ║
+# ║  These are the DESIRED policy, declared and reviewable in Git. They do   ║
+# ║  nothing until the VPC CNI NetworkPolicy controller is enabled on the    ║
+# ║  cluster, which the EKS platform deliberately keeps as a two-step        ║
+# ║  change:                                                                 ║
+# ║                                                                          ║
+# ║    1. enableNetworkPolicy = "true" on the vpc-cni addon in               ║
+# ║       terraform/modules/eks/main.tf, then terraform apply                ║
+# ║    2. these manifests (already here)                                     ║
+# ║                                                                          ║
+# ║  The API server ACCEPTS NetworkPolicy objects whether or not any         ║
+# ║  controller implements them, so `kubectl get networkpolicy -n kubeflow`  ║
+# ║  showing five policies proves nothing about enforcement. Until step 1    ║
+# ║  is done, every pod in the cluster can still drive the unauthenticated   ║
+# ║  KFP API.                                                                ║
+# ║                                                                          ║
+# ║  Verify enforcement, not existence:                                      ║
+# ║    kubectl get ds -n kube-system aws-node \                              ║
+# ║      -o jsonpath='{.spec.template.spec.containers[*].name}'              ║
+# ║  The aws-network-policy-agent container is present only when enabled.    ║
+# ╚══════════════════════════════════════════════════════════════════════════╝
+---
+# Default-deny ingress for the whole namespace. Everything below re-opens
+# specific paths; anything not named here cannot reach KFP at all.
+#
+# Ingress only. A default-deny *egress* was considered and not applied: KFP's
+# pods need S3 over the NAT gateway, the Kubernetes API (Argo creates pods for
+# every pipeline step), and DNS - so an egress fence is substantially more
+# likely to break the platform than to protect it, for a threat (KFP
+# exfiltrating data) that is far less pressing than the one addressed here
+# (anything in the cluster driving KFP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: kubeflow
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+
+---
+# KFP is thirteen Deployments that talk to each other constantly - the API
+# server to MySQL and the metadata gRPC service, the UI to the API server, the
+# cache server to the API server. Without this the default-deny above breaks
+# KFP entirely rather than fencing it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: kubeflow
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+
+---
+# CI. The platform-runners scale set in arc-runners compiles pipelines, uploads
+# new versions, and triggers runs against ml-pipeline:8888.
+#
+# This is the whole reason the runners being in-cluster matters: KFP needs no
+# Ingress, no public exposure and no credentials, because the only client that
+# has to reach it is already inside the cluster. A GitHub-hosted runner would
+# force KFP to be exposed, which would then demand real authentication.
+#
+# Matched on the namespace's kubernetes.io/metadata.name label, which the API
+# server sets automatically on every namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ci-runners
+  namespace: kubeflow
+spec:
+  podSelector:
+    matchLabels:
+      app: ml-pipeline
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: arc-runners
+      ports:
+        - protocol: TCP
+          port: 8888
+        - protocol: TCP
+          port: 8887
+
+---
+# MLOps services. The ingestion worker triggers a pipeline run after versioning
+# a dataset; it runs in mlops-system.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-mlops-system
+  namespace: kubeflow
+spec:
+  podSelector:
+    matchLabels:
+      app: ml-pipeline
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mlops-system
+      ports:
+        - protocol: TCP
+          port: 8888
+        - protocol: TCP
+          port: 8887
+
+---
+# Prometheus.
+#
+# Included even though no KFP ServiceMonitor is deployed yet, because this is
+# the classic trap with a default-deny namespace: metrics silently stop and the
+# only symptom is a gap in a dashboard nobody is looking at. Adding a
+# ServiceMonitor later should not also require remembering this.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scraping
+  namespace: kubeflow
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring

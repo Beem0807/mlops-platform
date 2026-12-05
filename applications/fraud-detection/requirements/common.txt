@@ -1,0 +1,21 @@
+# Shared by all three images.
+#
+# pandas is pinned BELOW 3.0 on purpose, and this is the reason:
+# evidently 0.7.23 imports pandas.core.dtypes.common.infer_dtype_from_object,
+# which pandas 3.0 removed. On pandas 3.x the monitoring image cannot even
+# import evidently. Verified, not assumed.
+#
+# The alternative - pandas 3 for training, pandas 2 for monitoring - was
+# rejected. Training and monitoring read the same files and must agree on how
+# those files parse. The training metrics were checked on both and are
+# identical to four decimal places, so the conservative pin costs nothing.
+#
+# NOTE: s3fs and fsspec are deliberately NOT here. s3fs depends on
+# aiobotocore, which pins botocore far below what a current boto3 needs, so
+# putting both in one environment is unresolvable - see requirements/dvc.txt.
+# Only the monitoring image needs s3fs, and it needs no boto3.
+pandas==2.3.3
+numpy==2.5.4
+
+# Parquet.
+pyarrow==26.0.1

@@ -1,0 +1,125 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kserve
+  namespace: argocd
+  annotations:
+    # Wave 2: after the CRDs (wave 1) and after cert-manager (wave 0), which
+    # issues the certificate the webhooks depend on.
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kserve
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # The platform's Route53 domain. InferenceServices are published at
+          # <name>-<namespace>.platform.<domain>, which the existing
+          # *.platform.<domain> ACM wildcard already covers.
+          domainName: '{{index .metadata.annotations "domain-name"}}'
+  template:
+    metadata:
+      name: 'mlops-kserve-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kserve
+    spec:
+      project: mlops
+      source:
+        # kserve-resources, not kserve.
+        #
+        # KServe restructured its chart publishing: from v0.17.0 the controller
+        # chart is published as `kserve-resources` and only `kserve-crd`
+        # continues under the old naming. The `kserve` chart stops at v0.16.0 -
+        # and a `kserve:v0.17.0` tag is listed in the registry but does not
+        # pull, so trusting the tag list alone produces a sync failure.
+        repoURL: ghcr.io/kserve/charts
+        chart: kserve-resources
+        targetRevision: v0.21.0
+        helm:
+          releaseName: kserve
+          values: |
+            kserve:
+              controller:
+                # ── The single most consequential setting here ──────────────
+                #
+                # "Standard" is plain Kubernetes: Deployments, Services, HPAs
+                # and Ingresses. An InferenceService is then served by the AWS
+                # Load Balancer Controller the platform already runs, behind
+                # the ACM certificate it already has. No Knative, no Istio, no
+                # second ingress controller, no second certificate authority.
+                #
+                # The chart's default is "Knative", which needs Knative Serving
+                # and an Istio ingress gateway.
+                #
+                # Note the name. In v0.21.0 the enum was renamed:
+                #
+                #   LegacyRawDeployment = "RawDeployment" // deprecated: use Standard
+                #   Standard            = "Standard"
+                #   LegacyServerless    = "Serverless"    // deprecated: use Knative
+                #
+                # "RawDeployment" is still normalised by ParseDeploymentMode so
+                # it would work, but it is the deprecated spelling - most
+                # tutorials still use it.
+                deploymentMode: "Standard"
+
+                gateway:
+                  # Produces hostnames like
+                  # fraud-detection-mlops.platform.<domain> via the
+                  # domainTemplate below, covered by the platform's existing
+                  # *.platform.<domain> ACM wildcard. ExternalDNS picks the
+                  # record up from the generated Ingress.
+                  domain: 'platform.{{ .values.domainName }}'
+
+                  # Escaped so the ApplicationSet's Go templating emits this
+                  # literally. The braces are KServe's own template syntax,
+                  # evaluated by the controller at InferenceService creation -
+                  # not by Helm and not by ArgoCD. Without the backticks,
+                  # goTemplateOptions missingkey=error fails the render on
+                  # `.Name`.
+                  domainTemplate: '{{ `{{ .Name }}-{{ `{{ .Namespace }}` }}.{{ `{{ .IngressDomain }}` }}` }}'
+
+                  # TLS terminates at the ALB, so the cluster-internal scheme
+                  # is plain http. The ALB annotations on the InferenceService
+                  # handle the https listener and the redirect.
+                  urlScheme: http
+
+                  disableIngressCreation: false
+
+                  ingressGateway:
+                    # Kubernetes Ingress, not Gateway API: the platform's ALB
+                    # controller reconciles Ingress resources, and Gateway API
+                    # would need a GatewayClass it does not provide.
+                    enableGatewayApi: false
+                    # The chart default is "istio". Pointing this at the
+                    # platform's ingress class is what actually routes an
+                    # InferenceService through the ALB.
+                    className: alb
+
+                # Controller on workload nodes, like every other MLOps
+                # component - not the platform's core nodes.
+                nodeSelector:
+                  app: workload
+
+                tolerations:
+                  - key: app
+                    operator: Equal
+                    value: workload
+                    effect: NoSchedule
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

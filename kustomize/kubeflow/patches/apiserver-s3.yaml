@@ -1,0 +1,38 @@
+# Point the KFP API server at S3 instead of SeaweedFS.
+#
+# The four deletions matter more than the additions:
+#
+#   OBJECTSTORECONFIG_HOST / _PORT  hardcoded to seaweedfs.kubeflow:9000 in the
+#                                   base. Removing them lets the AWS SDK resolve
+#                                   the real S3 endpoint for the region.
+#   OBJECTSTORECONFIG_ACCESSKEY     sourced from the mlpipeline-minio-artifact
+#   OBJECTSTORECONFIG_SECRETACCESSKEY Secret. Removing them is what makes the SDK
+#                                   fall through to the IRSA web identity token
+#                                   instead of a static key pair.
+#
+# Leaving either credential var in place means KFP authenticates to S3 with
+# SeaweedFS's local credentials and every artifact write fails with 403.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-pipeline
+  namespace: kubeflow
+spec:
+  template:
+    spec:
+      containers:
+        - name: ml-pipeline-api-server
+          env:
+            - name: OBJECTSTORECONFIG_HOST
+              $patch: delete
+            - name: OBJECTSTORECONFIG_PORT
+              $patch: delete
+            - name: OBJECTSTORECONFIG_ACCESSKEY
+              $patch: delete
+            - name: OBJECTSTORECONFIG_SECRETACCESSKEY
+              $patch: delete
+            # S3 is TLS-only; the base sets this to "false" for SeaweedFS.
+            - name: OBJECTSTORECONFIG_SECURE
+              value: "true"
+            - name: OBJECTSTORECONFIG_BUCKETNAME
+              value: nabeem-fraud-detection-artifacts

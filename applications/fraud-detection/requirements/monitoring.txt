@@ -1,0 +1,19 @@
+# Image: fraud-detection-monitoring
+# Drift detection and the Prometheus exporter.
+#
+# This is the image that forces pandas<3 for everything. See common.txt.
+-r common.txt
+
+evidently==0.7.23
+
+# A hard dependency of evidently, not a direct import here.
+scikit-learn==1.9.1
+
+prometheus-client==0.26.0
+
+# s3fs lives HERE and only here. drift.py takes --reference and --current as
+# either local paths or s3:// URIs, which pandas resolves through fsspec. This
+# image installs no boto3, so aiobotocore's botocore pin conflicts with
+# nothing.
+s3fs==2026.9.0
+fsspec==2026.9.0

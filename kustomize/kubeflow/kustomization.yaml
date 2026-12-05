@@ -1,0 +1,91 @@
+# Standalone Kubeflow Pipelines 2.18.0, patched for S3 and IRSA.
+#
+# ── Why Kustomize and not Helm ───────────────────────────────────────────────
+#
+# There is no Helm chart. Kubeflow publishes none, and the only two on
+# ArtifactHub are a 1-star stub and getindata's chart, last updated 2022-08-22
+# at appVersion 1.8.2 - KFP *v1*, which was a different product before the v2
+# rewrite of the pipeline spec, SDK and backend. Kustomize is the upstream
+# deployment method.
+#
+# ── Why a remote base rather than vendored manifests ─────────────────────────
+#
+# `?ref=2.18.0` pins a released tag, which is the same class of guarantee as
+# `targetRevision: v0.21.0` on a Helm chart. This platform already fetches four
+# other sources at render time - jetstack, community-charts, ghcr.io/kserve and
+# the EKS repo - so vendoring KFP alone would single out one component for
+# hermeticity that the other four do not have.
+#
+# The real risk is not upstream disappearing. It is that a Kustomize patch whose
+# target matches nothing is **silently ignored**: an upstream rename would
+# quietly drop the SeaweedFS removal or the IRSA annotations, and KFP would come
+# up healthy while writing artifacts to in-cluster storage instead of S3. That is
+# what the manual render checklist in docs/compatibility.md exists to catch -
+# run it on every KFP version bump.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kubeflow
+
+resources:
+  - github.com/kubeflow/pipelines/manifests/kustomize/env/platform-agnostic?ref=2.18.0
+  # Network fence for the unauthenticated KFP API. Standalone KFP has no
+  # authentication at all, so network position is the only access control
+  # there is - see the file for the full reasoning.
+  - networkpolicy.yaml
+
+patches:
+  # ── Remove SeaweedFS ────────────────────────────────────────────────────────
+  # KFP 2.18.0 ships SeaweedFS as its default object store - MinIO in older
+  # guides, which is why most tutorials describe something different. All five
+  # resources go; artifacts live in S3.
+  - path: patches/remove-seaweedfs.yaml
+
+  # ── Point the API server at S3 ──────────────────────────────────────────────
+  # The base hardcodes OBJECTSTORECONFIG_HOST=seaweedfs.kubeflow,
+  # OBJECTSTORECONFIG_PORT=9000 and OBJECTSTORECONFIG_SECURE=false, and pulls
+  # credentials from the mlpipeline-minio-artifact Secret. Removing the host,
+  # port and both credential vars is what makes the AWS SDK resolve the real S3
+  # endpoint and pick up credentials from IRSA.
+  - path: patches/apiserver-s3.yaml
+
+  # ── Artifact repository for Argo Workflows ──────────────────────────────────
+  # The workflow controller writes step artifacts itself and has its own
+  # object-store config, separate from the API server's.
+  - path: patches/workflow-controller-s3.yaml
+
+configMapGenerator:
+  # defaultPipelineRoot is where v2 pipelines write artifacts. Without it KFP
+  # falls back to minio://mlpipeline/v2/artifacts - which, with SeaweedFS
+  # removed, is an endpoint that no longer exists.
+  #
+  # The s3 provider block with `credentials.fromEnv: true` is what makes the
+  # driver and launcher use the AWS SDK default chain rather than looking for a
+  # Secret. That is the single setting that lets this platform run KFP with no
+  # static AWS keys anywhere.
+  - name: kfp-launcher
+    behavior: merge
+    literals:
+      - defaultPipelineRoot=s3://nabeem-fraud-detection-artifacts/kfp/v2/artifacts
+      - |
+        providers=s3:
+          default:
+            endpoint: s3.amazonaws.com
+            disableSSL: false
+            forcePathStyle: false
+            region: PLACEHOLDER_REGION
+            credentials:
+              fromEnv: true
+
+  # bucketName is read by the API server for the v1 artifact path.
+  - name: pipeline-install-config
+    behavior: merge
+    literals:
+      - bucketName=nabeem-fraud-detection-artifacts
+
+generatorOptions:
+  # Without this, kustomize appends a content hash to generated ConfigMap names
+  # and rewrites references to them. The base's Deployments reference
+  # `kfp-launcher` and `pipeline-install-config` by their plain names, and so do
+  # KFP's own controllers at runtime - which kustomize cannot rewrite.
+  disableNameSuffixHash: true

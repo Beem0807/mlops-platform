@@ -1,0 +1,47 @@
+# Test-only dependencies: the union of what the three images install, plus the
+# test harness. Only CI and a developer use this file; no image installs it.
+#
+# The images never see this combination. requests is pinned to kfp's
+# requirement rather than ingestion.txt's, because the two genuinely disagree
+# (kfp wants 2.33.0, ingestion 2.34.2) and in the cluster they are separate
+# images so it never arises. Nothing in the tests depends on the difference -
+# requests.post is replaced wholesale in the GitHub App tests.
+#
+# Two things are deliberately ABSENT, both for the same reason - they cannot
+# co-resolve with boto3, and in the cluster they live in images that have no
+# boto3 at all:
+#
+#   s3fs / fsspec  pull aiobotocore, which pins botocore against boto3 1.44.2.
+#                  They belong to the monitoring image, which has no boto3.
+#                  payloads.py imports s3fs lazily and only on the S3
+#                  payload-listing path; the tests drive that path with local
+#                  parquet, so nothing here needs it.
+#
+#   dvc[s3]        same conflict, which is why pipeline.Dockerfile isolates the
+#                  DVC CLI in its own virtualenv. The worker integration tests
+#                  skip cleanly when the `dvc` binary is missing; ci.yml
+#                  installs it into a separate venv and puts only its binary on
+#                  PATH, so they run rather than skip.
+
+-r common.txt
+
+# the pipeline image
+scikit-learn==1.9.1
+mlflow==3.18.0
+boto3==1.44.2
+
+# the ingestion image
+PyJWT[crypto]==2.15.1
+
+# the monitoring image
+evidently==0.7.23
+prometheus-client==0.26.0
+
+# compiling and submitting the pipeline
+kfp==2.18.0
+requests==2.33.0
+
+# the harness
+pytest==8.4.2
+moto==5.2.6
+PyYAML==6.0.3

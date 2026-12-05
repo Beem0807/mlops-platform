@@ -1,0 +1,16 @@
+# Image: fraud-detection-pipeline
+# Runs the validate, preprocess, train and evaluate steps of the KFP pipeline.
+-r common.txt
+
+scikit-learn==1.9.1
+
+# Tracking server client and model registry. The full package, not
+# mlflow-skinny: the training step calls mlflow.sklearn.log_model, which skinny
+# does not include.
+mlflow==3.18.0
+
+# For the MLflow artifact store, and for fetching inputs that are not passed as
+# KFP artifacts. KFP v2 stages Input/Output artifacts to local paths before a
+# step runs, so the steps themselves read local files and need no s3:// support
+# in pandas - which is what keeps s3fs out of this image.
+boto3==1.44.2

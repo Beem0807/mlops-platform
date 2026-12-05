@@ -1,0 +1,22 @@
+# DVC remote. Committed on purpose - this is project configuration, not a secret.
+#
+# No credentials and no region. Both come from the AWS SDK default chain, which
+# IRSA satisfies inside the cluster (it injects AWS_REGION and a web-identity
+# token into every pod) and which a developer's profile satisfies locally.
+# Hardcoding the region here would pin the repository to one region for no gain;
+# putting keys here would be a credential in Git.
+#
+# This remote is what `dvc pull` reads. Pipeline runs resolve dataset versions
+# from here by hash - `dvc pull` does not fall back to the source URL recorded
+# in data/raw/creditcard.csv.dvc, so this bucket must be reachable from any pod
+# that needs the data. The URL in the pointer is the seed (`dvc update`) and the
+# provenance record, not the everyday fetch path. See
+# applications/fraud-detection/data/raw/README.md.
+#
+# The bucket is provisioned by Crossplane - see
+# gitops/crossplane/s3-buckets.yaml. The name is fixed by this platform rather
+# than account-specific, so it is safe to state here.
+[core]
+    remote = s3remote
+['remote "s3remote"']
+    url = s3://nabeem-fraud-detection-datasets/dvc

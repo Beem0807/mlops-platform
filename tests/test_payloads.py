@@ -1,0 +1,218 @@
+"""Decoding KServe's inference payload logs.
+
+KServe v0.21 writes batched parquet directly to S3, so there is no receiver
+service in this design. What it writes is NOT a feature table: each row is a
+CloudEvent record with the inference body base64-encoded in a `bytes` column,
+per pkg/logger/marshaller_record.go upstream. These tests use that exact
+schema, because a decoder tested against a convenient shape proves nothing.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+
+import pandas as pd
+import pytest
+
+from common.schema import FEATURES
+from monitoring.payloads import PayloadError, load_logs, recent_log_uris
+
+from datetime import datetime, timedelta, timezone
+
+
+def instances(n, width=len(FEATURES), seed=0):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    return [[float(v) for v in rng.normal(0, 1, width)] for _ in range(n)]
+
+
+class TestDecodeV1:
+    def test_decodes_instances(self, kserve_log_parquet):
+        rows = instances(50)
+        path = kserve_log_parquet([{"instances": rows[i : i + 5]} for i in range(0, 50, 5)])
+        frame = load_logs([path], list(FEATURES))
+        assert frame.shape == (50, len(FEATURES))
+        assert list(frame.columns) == list(FEATURES)
+
+    def test_all_columns_numeric(self, kserve_log_parquet):
+        path = kserve_log_parquet([{"instances": instances(10)}])
+        frame = load_logs([path], list(FEATURES))
+        assert all(pd.api.types.is_numeric_dtype(frame[c]) for c in frame.columns)
+
+    def test_dict_instances_with_consistent_keys(self, kserve_log_parquet):
+        rows = [dict(zip(FEATURES, row)) for row in instances(5)]
+        path = kserve_log_parquet([{"instances": rows}])
+        assert len(load_logs([path], list(FEATURES))) == 5
+
+    def test_dict_instances_with_inconsistent_keys_are_skipped(self, kserve_log_parquet):
+        # Column order would be ambiguous, and guessing it would silently
+        # mis-assign features.
+        rows = [dict(zip(FEATURES, r)) for r in instances(3)]
+        del rows[1][FEATURES[0]]
+        path = kserve_log_parquet([{"instances": rows}])
+        with pytest.raises(PayloadError):
+            load_logs([path], list(FEATURES))
+
+
+class TestDecodeV2:
+    def test_open_inference_protocol(self, kserve_log_parquet):
+        rows = instances(10)
+        flat = [v for row in rows for v in row]
+        path = kserve_log_parquet(
+            [{"inputs": [{"name": "input-0", "shape": [10, len(FEATURES)],
+                          "datatype": "FP32", "data": flat}]}]
+        )
+        frame = load_logs([path], list(FEATURES))
+        assert frame.shape == (10, len(FEATURES))
+
+    def test_v2_with_inconsistent_shape_is_rejected(self, kserve_log_parquet):
+        path = kserve_log_parquet(
+            [{"inputs": [{"shape": [3, len(FEATURES)], "data": [1.0, 2.0]}]}]
+        )
+        with pytest.raises(PayloadError):
+            load_logs([path], list(FEATURES))
+
+
+class TestRejects:
+    def test_response_only_logs(self, kserve_log_parquet):
+        # Responses hold predictions, not inputs. Reporting this rather than
+        # returning an empty frame is what tells an operator the logger is set
+        # to mode: response.
+        path = kserve_log_parquet(
+            [{"predictions": [0, 1]}],
+            reqtype="org.kubeflow.serving.inference.response",
+        )
+        with pytest.raises(PayloadError, match="mode: response"):
+            load_logs([path], list(FEATURES))
+
+    def test_feature_width_mismatch(self, kserve_log_parquet):
+        # The served model takes a different number of features than this code
+        # expects. Reporting the widths found is what makes it diagnosable.
+        path = kserve_log_parquet([{"instances": [[1.0, 2.0, 3.0]]}])
+        with pytest.raises(PayloadError, match="expected 29 values"):
+            load_logs([path], list(FEATURES))
+
+    def test_no_files(self):
+        with pytest.raises(PayloadError, match="no payload-log files"):
+            load_logs([], list(FEATURES))
+
+    def test_unreadable_file_is_skipped_then_reported(self, tmp_path):
+        bad = tmp_path / "not-parquet.parquet"
+        bad.write_text("this is not parquet")
+        with pytest.raises(PayloadError, match="none of the payload-log files"):
+            load_logs([bad], list(FEATURES))
+
+    def test_missing_schema_columns(self, tmp_path):
+        # Guards against an upstream logRecord change: one clear error rather
+        # than a KeyError deep in a loop.
+        path = tmp_path / "wrong.parquet"
+        pd.DataFrame({"foo": [1], "bar": [2]}).to_parquet(path, index=False)
+        with pytest.raises(PayloadError, match="missing columns"):
+            load_logs([path], list(FEATURES))
+
+
+class TestResilience:
+    def test_corrupt_base64_is_skipped_not_fatal(self, kserve_log_parquet):
+        # One malformed payload out of thousands must not take down a drift
+        # run.
+        path = kserve_log_parquet([{"instances": instances(5)}])
+        frame = pd.read_parquet(path)
+        frame.loc[len(frame)] = frame.iloc[0].to_dict()
+        frame.loc[len(frame) - 1, "bytes"] = "!!!not-base64!!!"
+        frame.to_parquet(path, index=False)
+        assert len(load_logs([path], list(FEATURES))) == 5
+
+    def test_valid_base64_that_is_not_json_is_skipped(self, kserve_log_parquet):
+        path = kserve_log_parquet([{"instances": instances(5)}])
+        frame = pd.read_parquet(path)
+        frame.loc[len(frame)] = frame.iloc[0].to_dict()
+        frame.loc[len(frame) - 1, "bytes"] = base64.standard_b64encode(b"\xff\xfe").decode()
+        frame.to_parquet(path, index=False)
+        assert len(load_logs([path], list(FEATURES))) == 5
+
+    def test_mixed_request_and_response_rows(self, kserve_log_parquet, tmp_path):
+        # mode: all writes both. Only requests carry inputs; including
+        # responses would double-count every inference.
+        req = kserve_log_parquet([{"instances": instances(4)}], name="req.parquet")
+        frame = pd.read_parquet(req)
+        resp = frame.iloc[0].to_dict()
+        resp["reqType"] = "org.kubeflow.serving.inference.response"
+        resp["bytes"] = base64.standard_b64encode(json.dumps({"predictions": [0]}).encode()).decode()
+        frame.loc[len(frame)] = resp
+        frame.to_parquet(req, index=False)
+        assert len(load_logs([req], list(FEATURES))) == 4
+
+
+class TestWindowSelection:
+    """recent_log_uris filters on LastModified, because the keys hold no date."""
+
+    class FakeFS:
+        def __init__(self, entries):
+            self.entries = entries
+
+        def find(self, path, detail=True, withdirs=False):
+            return self.entries
+
+    BASE = "nabeem-fraud-detection-artifacts/observations/mlops/fraud-detection/predictor"
+
+    def _entries(self, now):
+        return {
+            f"{self.BASE}/r1-request.parquet": {"LastModified": now - timedelta(minutes=5)},
+            f"{self.BASE}/r2-request.parquet": {"LastModified": now - timedelta(hours=2)},
+            f"{self.BASE}/r3-request.parquet": {"LastModified": now - timedelta(hours=30)},
+            f"{self.BASE}/notes.txt": {"LastModified": now},
+            f"{self.BASE}/r4-request.parquet": {},
+        }
+
+    def test_only_objects_inside_the_window(self):
+        now = datetime.now(timezone.utc)
+        got = recent_log_uris(f"s3://{self.BASE}", 6, fs=self.FakeFS(self._entries(now)))
+        assert len(got) == 2
+        assert all(u.endswith(".parquet") for u in got)
+
+    def test_widening_the_window_includes_older_objects(self):
+        now = datetime.now(timezone.utc)
+        got = recent_log_uris(f"s3://{self.BASE}", 48, fs=self.FakeFS(self._entries(now)))
+        assert len(got) == 3
+
+    def test_non_parquet_is_ignored(self):
+        now = datetime.now(timezone.utc)
+        got = recent_log_uris(f"s3://{self.BASE}", 6, fs=self.FakeFS(self._entries(now)))
+        assert not any("notes.txt" in u for u in got)
+
+    def test_entry_without_last_modified_is_skipped(self):
+        # Treating it as current would feed stale traffic into a comparison.
+        now = datetime.now(timezone.utc)
+        got = recent_log_uris(f"s3://{self.BASE}", 6, fs=self.FakeFS(self._entries(now)))
+        assert not any("r4-request" in u for u in got)
+
+    def test_newest_first_so_the_limit_keeps_recent_traffic(self):
+        now = datetime.now(timezone.utc)
+        many = {
+            f"{self.BASE}/x{i}-request.parquet": {"LastModified": now - timedelta(minutes=i)}
+            for i in range(20)
+        }
+        got = recent_log_uris(f"s3://{self.BASE}", 6, limit=3, fs=self.FakeFS(many))
+        assert [u.split("/")[-1] for u in got] == [
+            "x0-request.parquet",
+            "x1-request.parquet",
+            "x2-request.parquet",
+        ]
+
+    def test_non_s3_uri_rejected(self):
+        with pytest.raises(PayloadError, match="s3://"):
+            recent_log_uris("/local/path", 6, fs=self.FakeFS({}))
+
+    def test_missing_prefix_returns_empty(self):
+        class Missing:
+            def find(self, *args, **kwargs):
+                raise FileNotFoundError
+
+        assert recent_log_uris(f"s3://{self.BASE}", 6, fs=Missing()) == []
+
+    def test_returns_full_s3_uris(self):
+        now = datetime.now(timezone.utc)
+        got = recent_log_uris(f"s3://{self.BASE}", 6, fs=self.FakeFS(self._entries(now)))
+        assert all(u.startswith("s3://") for u in got)

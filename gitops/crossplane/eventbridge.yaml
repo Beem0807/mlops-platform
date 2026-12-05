@@ -1,0 +1,145 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: crossplane-claims-events
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: crossplane-claims
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # Read from the ArgoCD cluster Secret the EKS platform maintains, so
+          # no AWS account ID or region is hardcoded in this repository.
+          accountId: '{{index .metadata.annotations "aws-account-id"}}'
+          region: '{{index .metadata.labels "region"}}'
+  template:
+    metadata:
+      name: 'crossplane-claims-events-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: crossplane-claims
+    spec:
+      project: mlops
+      source:
+        # charts/raw lives in the EKS platform repository rather than here. It
+        # is a generic passthrough chart - 20 lines that render
+        # Values.resources verbatim - and the mlops AppProject permits this
+        # repository as a source so the two copies cannot drift apart.
+        #
+        # The resources below go through a chart rather than straight into
+        # gitops/ because this Application's path is synced with
+        # directory.recurse, which applies manifests verbatim. A chart lets the
+        # ApplicationSet template the AWS account ID and region in from the
+        # cluster Secret instead of hardcoding them.
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: crossplane-claims-events
+          values: |
+            # S3 -> EventBridge -> SQS wiring. Wave 2: the rule targets the queue and the notification targets the bucket, both from wave 1
+            #
+            # S3 -> EventBridge -> SQS wiring for dataset ingestion.
+            #
+            # All four resources are Crossplane-managed. There is no manual AWS step and no
+            # Terraform involvement - the EKS platform owns the providers, this repository
+            # owns the claims.
+            #
+            # Why EventBridge rather than an S3 notification pointing straight at SQS: a
+            # bucket's notification configuration is a single AWS resource, so a second
+            # consumer later means editing the one object the first consumer already owns.
+            # Enabling EventBridge on the bucket once and matching events with rules lets
+            # consumers be added and removed independently.
+            #
+            # Note the API group: cloudwatchevents.aws.m.upbound.io. Upjet derives groups
+            # from Terraform resource names and an EventBridge rule is
+            # aws_cloudwatch_event_rule, so there is no "eventbridge" group.
+            resources:
+
+              - apiVersion: s3.aws.m.upbound.io/v1beta1
+                kind: BucketNotification
+                metadata:
+                  name: nabeem-fraud-detection-datasets-eventbridge
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    bucket: nabeem-fraud-detection-datasets
+                    eventbridge: true
+
+              - apiVersion: cloudwatchevents.aws.m.upbound.io/v1beta1
+                kind: Rule
+                metadata:
+                  name: fraud-detection-dataset-upload
+                  namespace: mlops-system
+                  labels:
+                    rule: fraud-detection-dataset-upload
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    description: Dataset uploads under raw/ in the fraud detection dataset bucket
+                    state: ENABLED
+                    eventPattern: "{\n  \"source\": [\"aws.s3\"],\n  \"detail-type\": [\"Object Created\"],\n  \"detail\"\
+                      : {\n    \"bucket\": {\n      \"name\": [\"nabeem-fraud-detection-datasets\"]\n    },\n    \"object\":\
+                      \ {\n      \"key\": [{ \"prefix\": \"raw/\" }]\n    }\n  }\n}\n"
+                    tags:
+                      Workload: mlops
+                      Component: ingestion-rule
+                      Application: fraud-detection
+                      ManagedBy: crossplane
+
+              - apiVersion: cloudwatchevents.aws.m.upbound.io/v1beta1
+                kind: Target
+                metadata:
+                  name: fraud-detection-dataset-upload-to-sqs
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    ruleSelector:
+                      matchLabels:
+                        rule: fraud-detection-dataset-upload
+                    targetId: ingestion-queue
+                    arn: arn:aws:sqs:{{ .values.region }}:{{ .values.accountId }}:fraud-detection-ingestion
+                    deadLetterConfig:
+                      arn: arn:aws:sqs:{{ .values.region }}:{{ .values.accountId }}:fraud-detection-ingestion-dlq
+                    retryPolicy:
+                      maximumRetryAttempts: 3
+                      maximumEventAgeInSeconds: 3600
+
+              - apiVersion: sqs.aws.m.upbound.io/v1beta1
+                kind: QueuePolicy
+                metadata:
+                  name: fraud-detection-ingestion-policy
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    queueUrlSelector:
+                      matchLabels:
+                        queue: fraud-detection-ingestion
+                    policy: "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Sid\": \"AllowEventBridgeDelivery\"\
+                      ,\n      \"Effect\": \"Allow\",\n      \"Principal\": { \"Service\": \"events.amazonaws.com\" },\n\
+                      \      \"Action\": \"sqs:SendMessage\",\n      \"Resource\": \"arn:aws:sqs:{{ .values.region }}:{{ .values.accountId }}:fraud-detection-ingestion\"\
+                      ,\n      \"Condition\": {\n        \"ArnEquals\": {\n          \"aws:SourceArn\": \"arn:aws:events:{{ .values.region }}:{{ .values.accountId }}:rule/fraud-detection-dataset-upload\"\
+                      \n        }\n      }\n    }\n  ]\n}\n"
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

@@ -1,0 +1,214 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-fraud-detection-isvc
+  namespace: argocd
+  annotations:
+    # Wave 20: after KServe's CRDs (wave 0 via kserve-crds) and the KServe
+    # controller itself. An InferenceService applied before the controller is
+    # running is accepted by the API server and then sits with no status until
+    # the controller appears, which looks like a hang rather than an ordering
+    # problem.
+    argocd.argoproj.io/sync-wave: "20"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: serving
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        # Gated, like the platform's runner scale set.
+        #
+        # Both resources below depend on artifacts the FIRST pipeline run
+        # produces - a registered model under models/<version>/ and its
+        # reference data under reference/<model>/<version>/ - plus an image in
+        # an ECR repository that Crossplane only creates at wave 1 of this same
+        # sync. On a fresh install none of that exists yet, so without this
+        # gate the Application is permanently Degraded: the
+        # storage-initializer cannot fetch storageUri, and the exporter sits in
+        # ImagePullBackOff.
+        #
+        # Gating on the generator means no Application is created at all -
+        # nothing red in the UI, and nothing to prune when it is later
+        # enabled. Once the artifacts exist, label the ArgoCD cluster Secret
+        # with mlops-model=available - see docs/deployment.md.
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            mlops-model: available
+        values:
+          region: '{{index .metadata.labels "region"}}'
+          servingRoleArn: '{{index .metadata.annotations "mlops-serving-role-arn"}}'
+
+          # ── The one field a human edits in this file ─────────────────────
+          #
+          # The served model version. HALF OF A PROMOTION - it must move to the
+          # same version as referenceData in gitops/fraud-detection/drift-exporter.yaml,
+          # in the same commit. See docs/model-promotion.md.
+          #
+          # Written by the pipeline's publish-model step as
+          # models/<model>/<version>/ - a version-keyed prefix, not MLflow's
+          # generated models/m-<uuid>/ path, so a reviewer can see which version
+          # is being promoted.
+          modelUri: 's3://nabeem-fraud-detection-artifacts/models/fraud-detection/1'
+  template:
+    metadata:
+      name: 'mlops-fraud-detection-isvc-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: serving
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-fraud-detection-isvc
+          values: |
+            resources:
+              # Identity for the predictor.
+              #
+              # The serving role is read-only on S3 except for a PutObject
+              # scoped to the observations/ prefix - which is what lets the
+              # inference logger below write its payload logs. See
+              # terraform/mlops-workload-irsa.tf in the platform repository.
+              #
+              # The s3-* annotations are read by KServe's credential builder
+              # when the storage-initializer resolves storageUri. Without
+              # s3-region it falls back to us-east-1 and the download fails
+              # with a misleading 301 PermanentRedirect.
+              - apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: fraud-detection-predictor
+                  namespace: mlops
+                  annotations:
+                    eks.amazonaws.com/role-arn: {{ .values.servingRoleArn }}
+                    serving.kserve.io/s3-region: {{ .values.region }}
+                    serving.kserve.io/s3-usehttps: "1"
+                  labels:
+                    app.kubernetes.io/name: fraud-detection
+                    app.kubernetes.io/part-of: mlops-platform
+
+              - apiVersion: serving.kserve.io/v1beta1
+                kind: InferenceService
+                metadata:
+                  name: fraud-detection
+                  namespace: mlops
+                  labels:
+                    app.kubernetes.io/name: fraud-detection
+                    app.kubernetes.io/part-of: mlops-platform
+                  annotations:
+                    # Standard deployment, not Serverless. The platform has no
+                    # Knative, which Serverless mode requires - see
+                    # docs/compatibility.md. Set at the chart level too
+                    # (deploymentMode: Standard); repeated here so the intent
+                    # survives someone changing the chart default.
+                    serving.kserve.io/deploymentMode: Standard
+                spec:
+                  predictor:
+                    serviceAccountName: fraud-detection-predictor
+
+                    # Pinned explicitly rather than left to autoSelect.
+                    #
+                    # Two runtimes claim modelFormat sklearn:
+                    #   kserve-sklearnserver  priority 1  protocols v1, v2
+                    #   kserve-mlserver       priority 2  protocols v2 ONLY
+                    #
+                    # autoSelect prefers mlserver on priority, which serves v2
+                    # only - so the payload bodies the logger records would
+                    # silently change shape from {"instances": [...]} to
+                    # {"inputs": [...]} if upstream ever adjusts a priority.
+                    # The decoder in src/monitoring/payloads.py handles both,
+                    # but a monitoring pipeline whose input shape can change
+                    # under it is not one to rely on.
+                    model:
+                      modelFormat:
+                        name: sklearn
+
+                      # runtime and protocolVersion live on .model, not on
+                      # .predictor - they are PredictorExtensionSpec fields.
+                      # Put one level up they are silently dropped by the API
+                      # server's pruning, autoSelect runs anyway, and you get
+                      # mlserver with v2 payloads instead of what this says.
+                      runtime: kserve-sklearnserver
+                      protocolVersion: v1
+
+                      # Written by the pipeline's publish-model step, NOT by
+                      # MLflow directly.
+                      #
+                      # MLflow 3 stores a logged model under a generated id -
+                      # <artifact_root>/models/m-<uuid>/artifacts/ - and the
+                      # registry records source as `models:/m-<uuid>`, an
+                      # MLflow URI. The storage-initializer understands only
+                      # s3://, so pointing it at the registry does not work and
+                      # pointing it at the uuid path makes a promotion diff
+                      # unreviewable.
+                      #
+                      # publish_model.py copies those artifacts to this
+                      # version-keyed prefix, which is what makes
+                      # `.../fraud-detection/<N>` both real and readable. It
+                      # also asserts the directory holds exactly one
+                      # .joblib/.pkl/.pickle file, because KServe's sklearn
+                      # runtime errors on more than one.
+                      #
+                      # Deliberately a VERSIONED path, not a "current" symlink.
+                      # Promoting a model is then a commit that changes this
+                      # line - reviewable, revertable with git revert, and
+                      # auditable against the MLflow run it came from. CI
+                      # rewrites it; see .github/workflows.
+                      # From .values.modelUri, at the top of this file.
+                      storageUri: '{{ .values.modelUri }}'
+
+                      resources:
+                        requests:
+                          cpu: 200m
+                          memory: 512Mi
+                        limits:
+                          cpu: "1"
+                          memory: 2Gi
+
+                      securityContext:
+                        allowPrivilegeEscalation: false
+                        runAsNonRoot: true
+                        capabilities:
+                          drop: ["ALL"]
+
+                    # Payload logging straight to S3.
+                    #
+                    # This is the whole production-data capture path. KServe
+                    # v0.21's logger marshals batches to Parquet and uploads
+                    # them itself (pkg/logger/store.go handles s3 and s3a), so
+                    # there is no receiver service to run, scale or page for.
+                    #
+                    # mode: all records request and response as separate rows
+                    # correlated by `id`. Drift is computed on inputs only, so
+                    # request rows are what monitoring reads - but responses
+                    # cost little and make a prediction traceable to its input.
+                    #
+                    # Batching matters: without it every inference is one S3
+                    # PUT. 100 records or 60 seconds, whichever comes first.
+                    logger:
+                      mode: all
+                      url: s3://nabeem-fraud-detection-artifacts/observations
+                      batchSize: 100
+                      batchInterval: 60s
+
+                    # Serving sits on the default node pool, not the tainted
+                    # core pool - that one is for platform control plane
+                    # components.
+                    minReplicas: 1
+                    maxReplicas: 3
+      destination:
+        server: '{{.server}}'
+        namespace: mlops
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

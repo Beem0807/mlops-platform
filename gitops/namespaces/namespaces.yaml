@@ -1,0 +1,93 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-namespaces
+  namespace: argocd
+  annotations:
+    # Wave -1, the same convention the platform uses for its own namespaces:
+    # every namespace exists before anything tries to deploy into one.
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: namespaces
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-namespaces-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: namespaces
+    spec:
+      project: mlops
+      source:
+        # The platform's namespace chart, not a copy. Its values take a list of
+        # namespaces with optional per-namespace labels, annotations and
+        # ResourceQuota.
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/namespaces
+        helm:
+          releaseName: mlops-namespaces
+          values: |
+            global:
+              labels:
+                app.kubernetes.io/part-of: mlops-platform
+                app.kubernetes.io/managed-by: argocd
+              annotations: {}
+              # No default quota. A quota that is too small fails a pipeline run
+              # at pod-creation time with a message that points at the quota
+              # rather than at the pipeline, which is a poor first failure for
+              # anyone running this. Set per-namespace below once real resource
+              # usage is known.
+              resourceQuota: {}
+
+            # These namespaces are created here rather than in the platform's
+            # shared namespace list because that list is applied to every EKS
+            # deployment, including EKS-only ones. An EKS-only cluster must end
+            # up with none of them.
+            namespaces:
+              # Kubeflow Pipelines, its bundled MySQL, and Argo Workflows.
+              #
+              # A separate namespace because KFP's upstream Kustomize overlay
+              # hardcodes `namespace: kubeflow` and warns that moving it also
+              # requires patching a cluster-scoped ClusterRoleBinding, whose
+              # subject namespace the kustomize namespace transformer does not
+              # rewrite. Staying on the documented namespace keeps KFP on its
+              # supported upgrade path.
+              - name: kubeflow
+                labels:
+                  app.kubernetes.io/component: pipelines
+
+              # Everything this repository fully controls: cert-manager,
+              # PostgreSQL, MLflow, the KServe controller, the ingestion
+              # worker, the Evidently CronJob, the metrics exporter, and the
+              # Crossplane claims.
+              - name: mlops-system
+                labels:
+                  app.kubernetes.io/component: mlops-services
+
+              # Application workloads - the fraud detection InferenceService.
+              # Kept apart from mlops-system so a model deployment cannot be
+              # confused with a platform service, and so serving can later be
+              # given its own NetworkPolicy and quota.
+              - name: mlops
+                labels:
+                  app.kubernetes.io/component: workloads
+      destination:
+        server: '{{.server}}'
+        namespace: argocd
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

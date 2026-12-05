@@ -1,0 +1,189 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: crossplane-claims-ecr
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: crossplane-claims
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # Read from the ArgoCD cluster Secret the EKS platform maintains, so
+          # no AWS account ID or region is hardcoded in this repository.
+          region: '{{index .metadata.labels "region"}}'
+  template:
+    metadata:
+      name: 'crossplane-claims-ecr-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: crossplane-claims
+    spec:
+      project: mlops
+      source:
+        # charts/raw lives in the EKS platform repository rather than here. It
+        # is a generic passthrough chart - 20 lines that render
+        # Values.resources verbatim - and the mlops AppProject permits this
+        # repository as a source so the two copies cannot drift apart.
+        #
+        # The resources below go through a chart rather than straight into
+        # gitops/ because this Application's path is synced with
+        # directory.recurse, which applies manifests verbatim. A chart lets the
+        # ApplicationSet template the AWS account ID and region in from the
+        # cluster Secret instead of hardcoding them.
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: crossplane-claims-ecr
+          values: |
+            # ECR repositories for the pipeline, ingestion and monitoring images
+            #
+            # ECR repositories for the three container images this platform builds.
+            #
+            # Three images, not one per pipeline component. The pipeline components share a
+            # single image because their dependencies are compatible - scikit-learn, pandas,
+            # mlflow - and one image means one build, one scan, and one digest to pin into a
+            # compiled pipeline. Ingestion and monitoring are separate because their
+            # dependency sets genuinely differ (boto3 and the Kubernetes client for
+            # ingestion; evidently for monitoring) and they release on their own cadence.
+            #
+            # imageTagMutability: IMMUTABLE is what makes the release flow in
+            # docs/running-the-pipeline.md meaningful. A compiled KFP pipeline version
+            # pins an image by digest, but an immutable tag is what guarantees a rebuild
+            # cannot silently change what an existing pipeline version resolves to.
+            resources:
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: Repository
+                metadata:
+                  name: fraud-detection-pipeline
+                  namespace: mlops-system
+                  annotations:
+                    crossplane.io/external-name: mlops/fraud-detection-pipeline
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    imageTagMutability: IMMUTABLE
+                    imageScanningConfiguration:
+                      scanOnPush: true
+                    encryptionConfiguration:
+                    - encryptionType: AES256
+                    tags:
+                      Workload: mlops
+                      Component: pipeline-image
+                      Application: fraud-detection
+                      ManagedBy: crossplane
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: Repository
+                metadata:
+                  name: fraud-detection-ingestion
+                  namespace: mlops-system
+                  annotations:
+                    crossplane.io/external-name: mlops/fraud-detection-ingestion
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    imageTagMutability: IMMUTABLE
+                    imageScanningConfiguration:
+                      scanOnPush: true
+                    encryptionConfiguration:
+                    - encryptionType: AES256
+                    tags:
+                      Workload: mlops
+                      Component: ingestion-image
+                      Application: fraud-detection
+                      ManagedBy: crossplane
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: Repository
+                metadata:
+                  name: fraud-detection-monitoring
+                  namespace: mlops-system
+                  annotations:
+                    crossplane.io/external-name: mlops/fraud-detection-monitoring
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    imageTagMutability: IMMUTABLE
+                    imageScanningConfiguration:
+                      scanOnPush: true
+                    encryptionConfiguration:
+                    - encryptionType: AES256
+                    tags:
+                      Workload: mlops
+                      Component: monitoring-image
+                      Application: fraud-detection
+                      ManagedBy: crossplane
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: LifecyclePolicy
+                metadata:
+                  name: fraud-detection-pipeline-lifecycle
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    repository: mlops/fraud-detection-pipeline
+                    policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
+                      \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
+                      \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\
+                      : 3\n      },\n      \"action\": { \"type\": \"expire\" }\n    },\n    {\n      \"rulePriority\"\
+                      : 2,\n      \"description\": \"Keep the 30 most recent images - a compiled pipeline version pins\
+                      \ a digest, so retention must outlive the pipeline versions still in KFP\",\n      \"selection\"\
+                      : {\n        \"tagStatus\": \"any\",\n        \"countType\": \"imageCountMoreThan\",\n        \"\
+                      countNumber\": 30\n      },\n      \"action\": { \"type\": \"expire\" }\n    }\n  ]\n}\n"
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: LifecyclePolicy
+                metadata:
+                  name: fraud-detection-ingestion-lifecycle
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    repository: mlops/fraud-detection-ingestion
+                    policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
+                      \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
+                      \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\
+                      : 3\n      },\n      \"action\": { \"type\": \"expire\" }\n    },\n    {\n      \"rulePriority\"\
+                      : 2,\n      \"description\": \"Keep the 15 most recent images\",\n      \"selection\": {\n     \
+                      \   \"tagStatus\": \"any\",\n        \"countType\": \"imageCountMoreThan\",\n        \"countNumber\"\
+                      : 15\n      },\n      \"action\": { \"type\": \"expire\" }\n    }\n  ]\n}\n"
+
+              - apiVersion: ecr.aws.m.upbound.io/v1beta1
+                kind: LifecyclePolicy
+                metadata:
+                  name: fraud-detection-monitoring-lifecycle
+                  namespace: mlops-system
+                spec:
+                  forProvider:
+                    region: {{ .values.region }}
+                    repository: mlops/fraud-detection-monitoring
+                    policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
+                      \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
+                      \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\
+                      : 3\n      },\n      \"action\": { \"type\": \"expire\" }\n    },\n    {\n      \"rulePriority\"\
+                      : 2,\n      \"description\": \"Keep the 15 most recent images\",\n      \"selection\": {\n     \
+                      \   \"tagStatus\": \"any\",\n        \"countType\": \"imageCountMoreThan\",\n        \"countNumber\"\
+                      : 15\n      },\n      \"action\": { \"type\": \"expire\" }\n    }\n  ]\n}\n"
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

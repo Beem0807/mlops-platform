@@ -1,0 +1,61 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kserve-crds
+  namespace: argocd
+  annotations:
+    # Wave 1: a separate Application from the controller, and earlier, so the
+    # CRDs are established before anything references them. This mirrors how
+    # the EKS platform installs the Prometheus Operator CRDs separately at its
+    # own wave 0 - the reasons are the same: CRDs outlive the controller that
+    # consumes them, and splitting them lets one be upgraded without the other.
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kserve
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-kserve-crds-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kserve
+    spec:
+      project: mlops
+      source:
+        # ArgoCD takes OCI Helm repositories without the oci:// scheme, matching
+        # how the EKS platform references registry-1.docker.io/bitnamicharts and
+        # public.ecr.aws/karpenter.
+        repoURL: ghcr.io/kserve/charts
+        chart: kserve-crd
+        targetRevision: v0.21.0
+        helm:
+          releaseName: kserve-crd
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          # prune: false, deliberately and unlike every other app here.
+          #
+          # Pruning a CRD deletes every custom resource of that kind
+          # cluster-wide. If this Application were ever removed or briefly
+          # failed to render, prune: true would take every InferenceService with
+          # it - and a deployed model would vanish rather than merely stop being
+          # managed.
+          prune: false
+          selfHeal: true
+        syncOptions:
+          # The InferenceService CRD schema is large; client-side apply would
+          # store the whole manifest in the last-applied-configuration
+          # annotation, which is capped at 256 KB.
+          - ServerSideApply=true

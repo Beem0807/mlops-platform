@@ -1,0 +1,167 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-cert-manager
+  namespace: argocd
+  annotations:
+    # Wave 0: before KServe (wave 2), which cannot start without it.
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: cert-manager
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-cert-manager-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: cert-manager
+    spec:
+      project: mlops
+      source:
+        repoURL: https://charts.jetstack.io
+        chart: cert-manager
+        targetRevision: v1.21.3
+        helm:
+          releaseName: cert-manager
+          values: |
+            # cert-manager exists here for exactly one reason: KServe's
+            # admission webhooks.
+            #
+            # Its chart templates a cert-manager.io/v1 Certificate with no
+            # conditional guard, and all six of its webhook configurations carry
+            # `cert-manager.io/inject-ca-from`. Without cert-manager the
+            # Certificate fails to apply, nothing populates the caBundle, and
+            # every InferenceService create fails because the API server cannot
+            # reach the webhook.
+            #
+            # Note what it is NOT doing. The issuer KServe asks for is
+            # `selfSigned: {}` - cert-manager provides no external trust at all
+            # here, only the plumbing to mint a self-signed certificate for a
+            # .svc name and inject its CA bundle. Public TLS is unchanged: the
+            # ACM wildcard certificate still terminates at the ALB, and ACM
+            # cannot issue for .svc names anyway. The two never interact.
+            #
+            # ── This is a CLUSTER-WIDE controller ──────────────────────────
+            #
+            # cert-manager has no watch-scope option - no namespacesToWatch, no
+            # scope setting. The chart's `namespace` value only decides where
+            # its own Services are installed and defaults to the release
+            # namespace, so there is nothing to set and nothing gained by
+            # setting it.
+            #
+            # Two consequences worth knowing, given this is installed from the
+            # *optional* MLOps repository:
+            #
+            #  1. It reconciles Certificate and Issuer resources in every
+            #     namespace, not just mlops-system.
+            #  2. Installing cert-manager in the EKS platform later would
+            #     conflict - two releases contending for the same cluster-scoped
+            #     CRDs and webhook configurations. If the platform ever needs
+            #     it, it should own it and this Application should be removed.
+            #
+            # Enabling MLOps therefore adds a cluster-wide controller to the
+            # cluster. That is a real widening of what the optional add-on does,
+            # and it is unavoidable with the KServe Helm chart.
+
+            # CRDs are installed by the chart rather than as a separate
+            # Application. Unlike the Prometheus operator CRDs in the EKS
+            # platform - split out so they can be upgraded independently -
+            # cert-manager's CRDs have exactly one consumer here, so a second
+            # Application would be ceremony. keep: true so that removing this
+            # Application does not delete Certificate resources out from under
+            # KServe's webhooks.
+            crds:
+              enabled: true
+              keep: true
+
+            global:
+              leaderElection:
+                # Must be a namespace cert-manager can write to. The default is
+                # kube-system, which the mlops AppProject does not permit.
+                namespace: mlops-system
+
+            replicaCount: 1
+
+            nodeSelector:
+              app: workload
+
+            tolerations:
+              - key: app
+                operator: Equal
+                value: workload
+                effect: NoSchedule
+
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                cpu: 500m
+                memory: 512Mi
+
+            webhook:
+              replicaCount: 1
+              nodeSelector:
+                app: workload
+              tolerations:
+                - key: app
+                  operator: Equal
+                  value: workload
+                  effect: NoSchedule
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+
+            cainjector:
+              # Required, not optional. The cainjector is the component that
+              # resolves `cert-manager.io/inject-ca-from` and writes the
+              # caBundle into KServe's webhook configurations. Disabling it
+              # leaves the webhooks with an empty caBundle and KServe
+              # non-functional.
+              enabled: true
+              replicaCount: 1
+              nodeSelector:
+                app: workload
+              tolerations:
+                - key: app
+                  operator: Equal
+                  value: workload
+                  effect: NoSchedule
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 300m
+                  memory: 512Mi
+
+            # No Prometheus scraping. cert-manager here is internal plumbing for
+            # one consumer, and a ServiceMonitor would add a dashboard nobody
+            # reads. Enable if certificate expiry ever needs alerting.
+            prometheus:
+              enabled: false
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          # cert-manager's CRDs are large enough that client-side apply's
+          # last-applied-configuration annotation is a risk.
+          - ServerSideApply=true

@@ -1,0 +1,24 @@
+# Argo Workflows' artifact repository.
+#
+# The workflow controller writes step inputs and outputs itself, through its own
+# object-store configuration - entirely separate from the API server's. Patching
+# only the API server leaves every pipeline *step* still trying to reach
+# SeaweedFS, which is a confusing failure because the KFP UI loads fine and
+# individual steps fail on artifact upload.
+#
+# `useSDKCreds: true` is the Argo equivalent of credentials.fromEnv - it makes
+# the controller use the AWS SDK default chain, which IRSA satisfies, instead of
+# looking for accessKeySecret/secretKeySecret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workflow-controller-configmap
+  namespace: kubeflow
+data:
+  artifactRepository: |
+    s3:
+      bucket: nabeem-fraud-detection-artifacts
+      keyFormat: "kfp/artifacts/{{workflow.namespace}}/{{workflow.name}}/{{workflow.creationTimestamp.Y}}/{{workflow.creationTimestamp.m}}/{{workflow.creationTimestamp.d}}/{{pod.name}}"
+      endpoint: s3.amazonaws.com
+      insecure: false
+      useSDKCreds: true

@@ -1,0 +1,280 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-ingestion-scaledjob
+  namespace: argocd
+  annotations:
+    # Wave 3: after the namespaces (-1) and the Crossplane claims (1) that
+    # create the queue this scales on. KEDA itself comes from the platform
+    # repository at wave 11 of the platform's own sync - a ScaledJob applied
+    # before the CRD exists fails and is retried, which is noisy but not
+    # harmful, and ArgoCD resolves it on the next pass.
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: ingestion
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          accountId: '{{index .metadata.annotations "aws-account-id"}}'
+          region: '{{index .metadata.labels "region"}}'
+
+          # ── The one field a human edits in this file ──────────────────────
+          #
+          # The ingestion image version, hoisted here rather than left inline
+          # 130 lines down. Only the VERSION is hoistable: the registry host is
+          # built from accountId and region above, which come from the cluster
+          # Secret, so the full reference cannot be a static value.
+          #
+          # Rewritten by scripts/pin-images.py to '@sha256:...' after the first
+          # build. ':0.1.0' is the pre-build placeholder and will not pull -
+          # `pin-images.py --check` reports it as unpinned.
+          ingestionVersion: ':0.1.0'
+  template:
+    metadata:
+      name: 'mlops-ingestion-scaledjob-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: ingestion
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-ingestion-scaledjob
+          values: |
+            # Event-driven dataset ingestion
+            #
+            # Dataset uploads arrive days or weeks apart, so nothing here runs
+            # continuously. KEDA watches the queue and creates a Job when a
+            # message lands; the Job drains the queue and exits. Steady state
+            # is zero pods.
+            #
+            # The worker is deliberately not a Deployment with its own poll
+            # loop. A pod idling for a week cannot be consolidated away by
+            # Karpenter, so the cost of waiting is a node rather than a pod.
+            resources:
+              # Tells KEDA which AWS identity to poll the queue with. With
+              # provider `aws` and neither roleArn nor identityOwner set, KEDA
+              # uses the OPERATOR's ServiceAccount identity - which is the
+              # EKS Pod Identity association created in the platform's
+              # terraform/keda.tf, granting sqs:GetQueueAttributes and nothing
+              # else.
+              #
+              # Setting identityOwner: workload instead would make KEDA use
+              # this namespace's ServiceAccount, and the queue-depth read would
+              # then depend on the broad pipeline role rather than a role that
+              # can only count messages.
+              - apiVersion: keda.sh/v1alpha1
+                kind: TriggerAuthentication
+                metadata:
+                  name: aws-pod-identity
+                  namespace: mlops-system
+                spec:
+                  podIdentity:
+                    provider: aws
+
+              - apiVersion: keda.sh/v1alpha1
+                kind: ScaledJob
+                metadata:
+                  name: fraud-detection-ingestion
+                  namespace: mlops-system
+                spec:
+                  # How often KEDA calls GetQueueAttributes. This is the
+                  # pickup latency for a new dataset: ~30s, against the 15
+                  # minutes a CronJob schedule would have given.
+                  pollingInterval: 30
+
+                  # One Job at a time. Each run ends in a push to the MLOps
+                  # repository's default branch, and two concurrent workers
+                  # would have one push rejected. The loser leaves its message
+                  # queued and the retry re-clones from the new tip, so the
+                  # failure is wasteful rather than corrupting - but there is
+                  # no reason to cause it.
+                  maxReplicaCount: 1
+
+                  # Keep a few terminated Jobs for log retrieval. Failures are
+                  # kept longer than successes because they are what anyone
+                  # goes looking for.
+                  successfulJobsHistoryLimit: 3
+                  failedJobsHistoryLimit: 5
+
+                  triggers:
+                    - type: aws-sqs-queue
+                      authenticationRef:
+                        name: aws-pod-identity
+                      metadata:
+                        queueURL: https://sqs.{{ .values.region }}.amazonaws.com/{{ .values.accountId }}/fraud-detection-ingestion
+                        awsRegion: {{ .values.region }}
+
+                        # One message is enough to justify a Job.
+                        queueLength: "1"
+
+                        # CRITICAL. This defaults to TRUE, which makes the
+                        # scaler count in-flight (invisible) messages toward
+                        # queue depth. A message being processed stays
+                        # invisible for the worker's 900s visibility timeout,
+                        # so with the default KEDA would keep seeing depth >= 1
+                        # for the whole run and start a second Job on top of
+                        # the first - exactly the concurrent push that
+                        # maxReplicaCount above exists to prevent.
+                        scaleOnInFlight: "false"
+
+                  jobTargetRef:
+                    # The Job gets one attempt. A failing batch must not be
+                    # retried by the Job controller: the SQS message is still
+                    # the source of truth for retries, and its redrive policy
+                    # (maxReceiveCount 3) already bounds them. Retrying in both
+                    # places multiplies the attempts.
+                    backoffLimit: 0
+
+                    # Bounded so a hung clone or a stuck dvc push cannot hold
+                    # the queue's only slot forever. Shorter than the 900s
+                    # visibility timeout, so a killed Job's message becomes
+                    # visible again rather than being silently dropped.
+                    activeDeadlineSeconds: 600
+
+                    template:
+                      metadata:
+                        labels:
+                          app.kubernetes.io/name: fraud-detection-ingestion
+                          app.kubernetes.io/part-of: mlops-platform
+                      spec:
+                        # Never Always: a Job that restarts its pod on failure
+                        # re-runs the whole batch inside the same Job, which
+                        # double-counts against nothing and hides the failure
+                        # from the SQS retry count.
+                        restartPolicy: Never
+                        serviceAccountName: mlops-pipeline
+                        securityContext:
+                          runAsNonRoot: true
+                          runAsUser: 1000
+                          runAsGroup: 1000
+                          fsGroup: 1000
+                          seccompProfile:
+                            type: RuntimeDefault
+                        containers:
+                          - name: worker
+                            # Immutable reference. CI rewrites this to the
+                            # digest it just pushed; the repository never
+                            # carries a floating tag. See .github/workflows.
+                            # Version from .values.ingestionVersion, at the top of this file.
+                            image: {{ .values.accountId }}.dkr.ecr.{{ .values.region }}.amazonaws.com/fraud-detection-ingestion{{ .values.ingestionVersion }}
+                            args:
+                              - --drain
+                            env:
+                              - name: AWS_REGION
+                                value: {{ .values.region }}
+                              - name: REPO_URL
+                                value: https://github.com/Beem0807/mlops-platform.git
+
+                              # Point everything that writes at /work, the big
+                              # volume. The worker clones into
+                              # tempfile.mkdtemp(), which follows TMPDIR, and
+                              # the clone holds the dataset twice over - once
+                              # in the working tree and once in the DVC cache.
+                              # Left at the default it would land in /tmp and
+                              # fill the small volume.
+                              #
+                              # HOME must be writable too: git and dvc both
+                              # expect to read and write a home directory, and
+                              # readOnlyRootFilesystem makes the image's one
+                              # unavailable.
+                              - name: TMPDIR
+                                value: /work
+                              - name: HOME
+                                value: /work
+                              - name: XDG_CACHE_HOME
+                                value: /work/.cache
+
+                              # Write access to push the dataset pointer
+                              # commit, as GitHub App credentials rather than a
+                              # token. github_auth.py signs a JWT with the key
+                              # below and exchanges it for an installation
+                              # token that lives only for this Job.
+                              #
+                              # Never a personal access token, and nothing
+                              # credential-bearing baked into the image.
+                              - name: GITHUB_APP_ID
+                                valueFrom:
+                                  secretKeyRef:
+                                    name: mlops-ingestion-github-app
+                                    key: app-id
+                              - name: GITHUB_APP_INSTALLATION_ID
+                                valueFrom:
+                                  secretKeyRef:
+                                    name: mlops-ingestion-github-app
+                                    key: installation-id
+
+                              # The PEM arrives as a mounted FILE, not a value.
+                              # A multi-line private key passed through an env
+                              # var is liable to have its newlines mangled
+                              # somewhere in the chain, and the resulting
+                              # failure is an opaque JWT signing error.
+                              - name: GITHUB_APP_PRIVATE_KEY_FILE
+                                value: /secrets/github-app/private-key
+                            resources:
+                              requests:
+                                cpu: 200m
+                                memory: 512Mi
+                              limits:
+                                # Generous because the worker holds a dataset
+                                # in a pandas frame to validate it. The 1 GiB
+                                # object ceiling in events.py is what bounds
+                                # this.
+                                cpu: "1"
+                                memory: 3Gi
+                            securityContext:
+                              allowPrivilegeEscalation: false
+                              readOnlyRootFilesystem: true
+                              capabilities:
+                                drop: ["ALL"]
+                            volumeMounts:
+                              # readOnlyRootFilesystem means the clone, the
+                              # downloaded CSV and the DVC cache all need
+                              # writable space. emptyDir rather than a PVC:
+                              # the data is worthless after the commit, and a
+                              # PVC would serialise Jobs on a single RWO
+                              # volume.
+                              - name: work
+                                mountPath: /work
+                              - name: tmp
+                                mountPath: /tmp
+                              - name: github-app
+                                mountPath: /secrets/github-app
+                                readOnly: true
+                        volumes:
+                          - name: work
+                            emptyDir:
+                              sizeLimit: 8Gi
+                          - name: tmp
+                            emptyDir:
+                              sizeLimit: 1Gi
+                          - name: github-app
+                            secret:
+                              secretName: mlops-ingestion-github-app
+                              # 0400. The key is readable by the worker's uid
+                              # and nothing else in the pod.
+                              defaultMode: 256
+                              items:
+                                - key: private-key
+                                  path: private-key
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

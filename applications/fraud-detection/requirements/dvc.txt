@@ -1,0 +1,18 @@
+# The DVC command-line tool, installed into its OWN virtualenv.
+#
+# Why isolated rather than alongside everything else:
+#
+#   dvc[s3] -> dvc-s3 -> s3fs -> aiobotocore, which pins
+#   botocore<1.43.118. boto3 1.44.2 requires botocore>=1.44.2. The two
+#   cannot coexist, and pip does not fail cleanly - it backtracks through
+#   years of boto3 releases until it reaches one with no wheel, tries to
+#   build it from source, and dies on configparser.SafeConfigParser, which
+#   Python 3.12 removed. The error names configparser and mentions neither
+#   boto3 nor dvc.
+#
+# The isolation is not a workaround, it reflects the real coupling: worker.py
+# and the pipeline steps invoke `dvc` as a SUBPROCESS and never import it, so
+# its dependency tree has no business in the application environment.
+# Resolved independently, dvc gets botocore 1.43.117 and the application gets
+# 1.44.2, and neither knows about the other.
+dvc[s3]==3.67.1
