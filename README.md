@@ -241,6 +241,7 @@ tests/                          pytest suite - 346 tests, no network, no AWS
   test_image_source_sha.py      image provenance read from the image (25)
   test_workflows.py             triggers, identity vs inputs, gates (53)
   test_upload_pipeline.py       DAG registered as a commit/digest pair (19)
+  test_template_escaping.py     ArgoCD's {{ }} vs every downstream engine (9)
   test_worker.py                worker end to end, moto + real git (9, marked slow)
 pytest.ini
 

@@ -25,7 +25,7 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 13 repo invariants (below) |
+| `scripts/verify.py` | 16 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
 Installs `kustomize` so the overlay render check runs rather than skipping.
@@ -56,6 +56,10 @@ Every check guards a **silent** failure — one that would not announce itself a
 | pipeline modules and Dockerfile `COPY` sources exist | a rename failing at pod start or image build rather than at review |
 | markdown links resolve, README test counts match | a repo read before it is run, where a dangling link is the first thing a reader finds |
 | no mutable image tags | a tag can be moved to different bytes; a digest cannot |
+| downstream `{{ }}` escaped inside ApplicationSets | ArgoCD evaluates `{{ }}` **before** External Secrets, Prometheus or Grafana ever see it. Under `missingkey=error` the Application is never generated at all; without that option it would render empty, which is worse |
+| every ApplicationSet declares a destination | an Application with no destination lands wherever ArgoCD defaults, or is rejected by the AppProject - and the rejection names the project, not the file |
+| workflows parse | a YAML slip in `.github/workflows/` disables the workflow silently; GitHub does not report a file it cannot read |
+| README sync waves match the manifests | a wave edited in one place and not the other, so the documented ordering is not the deployed ordering |
 | the kubeflow overlay renders correctly | a kustomize patch whose target matches nothing is **silently ignored** — `kustomize build` succeeding proves only that the patched objects still exist, never that the result is still correct |
 
 `pin-images.py --check` is reported but never fatal: before the first build nothing is pinned, so failing on it would fail the very first pull request by design.

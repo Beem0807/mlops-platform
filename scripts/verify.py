@@ -174,6 +174,89 @@ def check_go_template_enabled() -> None:
     record(FAIL if bad else PASS, "goTemplate enabled where .values is used", ", ".join(bad))
 
 
+def _go_template_actions(text: str):
+    """Yield (line, action_text, error) for every `{{ ... }}` Go would lex.
+
+    A regex cannot do this. `{{ \u0060{{ .x }}\u0060 }}` contains braces inside a raw
+    string, and a nested wrapper - `{{ \u0060{{ .a }}-{{ \u0060{{ .b }}\u0060 }}\u0060 }}` -
+    looks balanced to a regex while Go rejects it with
+    `unexpected "{" in operand`. So walk the text the way the lexer does:
+    inside an action, a backtick opens a raw string that swallows everything
+    (braces included) up to the next backtick, and a bare `{` outside one is
+    the error.
+    """
+    i, n = 0, len(text)
+    while True:
+        start = text.find("{{", i)
+        if start < 0:
+            return
+        line = text.count("\n", 0, start) + 1
+        j = start + 2
+        quote = None
+        while j < n:
+            ch = text[j]
+            if quote:
+                if ch == quote:
+                    quote = None
+                elif quote == '"' and ch == "\\":
+                    j += 1
+            elif ch in ('`', '"'):
+                quote = ch
+            elif ch == "{":
+                yield line, text[start:j + 1], 'unexpected "{" in operand'
+                i = j + 1
+                break
+            elif text.startswith("}}", j):
+                yield line, text[start:j + 2], None
+                i = j + 2
+                break
+            j += 1
+        else:
+            yield line, text[start:], "unclosed action"
+            return
+
+
+def check_downstream_templates_escaped() -> None:
+    """ArgoCD evaluates `{{ }}` before any downstream engine ever sees it.
+
+    An ApplicationSet with goTemplate renders the whole embedded manifest as a
+    Go template. A `{{ .password }}` meant for External Secrets, a
+    `{{ $value }}` meant for Prometheus, a `{{outcome}}` meant for a Grafana
+    legend - ArgoCD tries to resolve all of them against the generator's data
+    and, under missingkey=error, refuses to generate the Application at all.
+
+    The fix is a backtick raw string: `{{ \u0060{{ .password }}\u0060 }}` renders to the
+    literal `{{ .password }}`. One raw string wraps the whole value - wrapping
+    each expression separately nests them, and Go then fails to parse the
+    template at all.
+    """
+    allowed = [
+        re.compile(r"\{\{\s*\.values\."),
+        re.compile(r"\{\{\s*index\s+\.metadata"),
+        re.compile(r"\{\{\s*\.(server|name|nameNormalized)\s*\}\}"),
+        re.compile(r"\{\{-?\s*(if|else|end|range|with)\b"),
+    ]
+    raw_string = re.compile(r"\A\{\{-?\s*`.*`\s*-?\}\}\Z", re.S)
+    bad = []
+    for path in sorted((ROOT / "gitops").rglob("*.yaml")):
+        text = path.read_text()
+        if "kind: ApplicationSet" not in text:
+            continue
+        rel = path.relative_to(ROOT)
+        for line, action, error in _go_template_actions(text):
+            if error:
+                bad.append(f"{rel}:{line} {error}")
+            elif raw_string.match(action):
+                continue  # an escape: emitted verbatim for the downstream engine
+            elif not any(rule.match(action) for rule in allowed):
+                bad.append(f"{rel}:{line} unescaped {action.splitlines()[0][:40]}")
+    record(
+        FAIL if bad else PASS,
+        "downstream templates escaped",
+        "; ".join(bad[:3]) + (f" (+{len(bad) - 3} more)" if len(bad) > 3 else ""),
+    )
+
+
 def check_pins_not_gitignored() -> None:
     """build-images.yml commits these with `git add -A`.
 
@@ -360,6 +443,7 @@ CHECKS = [
     check_applicationset_destinations,
     check_template_values,
     check_go_template_enabled,
+    check_downstream_templates_escaped,
     check_pins_not_gitignored,
     check_pipeline_modules_exist,
     check_dockerfile_copies_exist,

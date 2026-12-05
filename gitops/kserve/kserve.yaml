@@ -85,7 +85,7 @@ spec:
                   # not by Helm and not by ArgoCD. Without the backticks,
                   # goTemplateOptions missingkey=error fails the render on
                   # `.Name`.
-                  domainTemplate: '{{ `{{ .Name }}-{{ `{{ .Namespace }}` }}.{{ `{{ .IngressDomain }}` }}` }}'
+                  domainTemplate: '{{ `{{ .Name }}-{{ .Namespace }}.{{ .IngressDomain }}` }}'
 
                   # TLS terminates at the ALB, so the cluster-internal scheme
                   # is plain http. The ALB annotations on the InferenceService
