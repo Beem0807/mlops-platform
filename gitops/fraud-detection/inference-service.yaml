@@ -113,6 +113,30 @@ spec:
                   predictor:
                     serviceAccountName: fraud-detection-predictor
 
+                    # Required, not a preference. Both node pools are tainted -
+                    # app=core on the core group, app=workload on the Karpenter
+                    # pool - so a predictor pod without a toleration is
+                    # unschedulable rather than merely misplaced, and the
+                    # InferenceService reports not-ready with no mention of
+                    # scheduling.
+                    #
+                    # app=workload is also what lets Karpenter provision for
+                    # it: a pending pod that tolerates the NodePool's taint is
+                    # what triggers a node, and one that tolerates nothing
+                    # triggers none.
+                    #
+                    # Both fields are declared on spec.predictor in the v0.21.0
+                    # CRD, so they survive the structural schema rather than
+                    # being pruned on apply.
+                    nodeSelector:
+                      app: workload
+
+                    tolerations:
+                      - key: app
+                        operator: Equal
+                        value: workload
+                        effect: NoSchedule
+
                     # Pinned explicitly rather than left to autoSelect.
                     #
                     # Two runtimes claim modelFormat sklearn:

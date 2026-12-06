@@ -126,6 +126,35 @@ spec:
                   disabled: true
                 torchserve:
                   disabled: true
+      # ── A field the API server writes and the chart never sets ──────────────
+      #
+      # The ClusterServingRuntime CRD declares httpGet.protocol with
+      # `default: TCP`, so every probe in the live object carries
+      #
+      #   protocol: TCP
+      #
+      # that the rendered chart does not. The Application is then permanently
+      # OutOfSync on a difference no sync can resolve: ArgoCD applies the
+      # manifest, the API server defaults the field straight back, and with
+      # selfHeal on it tries again on every reconcile.
+      #
+      # Only kserve-vllmserver has httpGet probes today, but the default
+      # applies to any runtime that gains one, so match the kind rather than a
+      # name. jqPathExpressions rather than jsonPointers because the index of a
+      # container with a probe is not stable.
+      #
+      # `protocol` is not even a field of the core HTTPGetAction - the upstream
+      # CRD generator emitted it - so there is nothing to set in Git to make
+      # the two agree. That is what separates this from the postgres
+      # volumeClaimTemplate case, where writing the defaulted fields was the
+      # better fix.
+      ignoreDifferences:
+        - group: serving.kserve.io
+          kind: ClusterServingRuntime
+          jqPathExpressions:
+            - '.spec.containers[]?.readinessProbe.httpGet.protocol'
+            - '.spec.containers[]?.startupProbe.httpGet.protocol'
+            - '.spec.containers[]?.livenessProbe.httpGet.protocol'
       destination:
         server: '{{.server}}'
         namespace: mlops-system
@@ -134,6 +163,11 @@ spec:
           prune: true
           selfHeal: true
         syncOptions:
+          # Without this, ignoreDifferences only quietens the diff - a sync
+          # triggered for any other reason still sends the manifest without
+          # the field and the API server defaults it back. This keeps the
+          # ignored paths out of the applied object too.
+          - RespectIgnoreDifferences=true
           # A ClusterServingRuntime's container spec is large enough that
           # client-side apply would store it in the last-applied annotation
           # and risk the 256 KiB metadata limit.

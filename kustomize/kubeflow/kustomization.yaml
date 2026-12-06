@@ -61,6 +61,21 @@ patches:
   # s3:// artifacts.
   - path: patches/remove-static-credentials.yaml
 
+  # ── Every KFP Deployment onto the workload nodes ────────────────────────────
+  # Both node pools are tainted - app=core on the core group, app=workload on
+  # the Karpenter pool - and upstream KFP sets no tolerations, so without this
+  # every pod in the namespace is Pending and nothing scales to fix it. The
+  # target selector applies it to all thirteen Deployments by kind, so a new
+  # component in a future KFP version is covered rather than left Pending.
+  - path: patches/node-placement.yaml
+    target:
+      kind: Deployment
+  # The signing-key init Job needs it too - its name carries a content hash, so
+  # it can only be selected by kind.
+  - path: patches/node-placement-job.yaml
+    target:
+      kind: Job
+
 configMapGenerator:
   # defaultPipelineRoot is where v2 pipelines write artifacts. Without it KFP
   # falls back to minio://mlpipeline/v2/artifacts - which, with SeaweedFS

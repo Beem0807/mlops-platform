@@ -1,0 +1,45 @@
+# Put KFP on the workload nodes.
+#
+# Without this, every KFP pod is Pending forever - not short of capacity, but
+# unschedulable, because **every node in the cluster carries a taint**:
+#
+#   core node group   label app=core      taint app=core:NO_SCHEDULE
+#   Karpenter NodePool label app=workload  taint app=workload:NoSchedule
+#
+# The upstream KFP manifests set no tolerations at all, so there is nowhere for
+# them to land. The symptom is the whole namespace Pending with no events about
+# resources, which reads like a cluster problem rather than a manifest one.
+#
+# Nothing scales to fix it either: cluster-autoscaler owns the core group, and
+# adding a node there would add another tainted node. Karpenter would provision
+# for a pending pod, but only one that tolerates app=workload.
+#
+# app=workload rather than app=core is the deliberate half of the choice. KFP
+# is a workload, not platform infrastructure - the same reasoning that puts
+# MLflow and PostgreSQL there, and what lets Karpenter size the node pool to
+# what the MLOps platform actually needs instead of consuming the fixed core
+# group that the platform's own controllers depend on.
+#
+# Selected by `target: {kind: Deployment}` in kustomization.yaml, so this
+# applies to all thirteen without naming them - a new KFP component in a future
+# version is then covered automatically rather than silently left Pending.
+#
+# metadata.name is required by the schema but ignored for matching when a
+# `target` selector is given.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: placeholder-selected-by-target
+spec:
+  template:
+    spec:
+      # Merged, not replaced: workflow-controller already sets
+      # `kubernetes.io/os: linux` and keeps it.
+      nodeSelector:
+        app: workload
+
+      tolerations:
+        - key: app
+          operator: Equal
+          value: workload
+          effect: NoSchedule

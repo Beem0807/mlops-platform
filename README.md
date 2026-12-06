@@ -251,6 +251,11 @@ scripts/
                                 the dataset md5 from the pointer and the commit
                                 from the checkout, so nothing is typed
   verify.py                     Repo invariants that guard SILENT failures.
+  check-schedulable.py          Renders every workload and checks it tolerates
+                                one of the two node taints. Separate from
+                                verify.py because it needs helm, kubectl and
+                                network; a pod that tolerates neither pool is
+                                Pending forever and nothing scales to fix it.
                                 What ci.yml runs; run it before pushing
   pin-images.py                 Rewrite manifests to immutable digests; also
                                 records which commit built the pipeline image
