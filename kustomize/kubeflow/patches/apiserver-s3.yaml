@@ -32,7 +32,22 @@ spec:
             - name: OBJECTSTORECONFIG_SECRETACCESSKEY
               $patch: delete
             # S3 is TLS-only; the base sets this to "false" for SeaweedFS.
+            # Safe to override by value because the base sets it by value too.
             - name: OBJECTSTORECONFIG_SECURE
               value: "true"
-            - name: OBJECTSTORECONFIG_BUCKETNAME
-              value: nabeem-fraud-detection-artifacts
+
+# OBJECTSTORECONFIG_BUCKETNAME is deliberately NOT set here.
+#
+# The base defines it with `valueFrom.configMapKeyRef` on
+# pipeline-install-config/bucketName, and a strategic-merge patch merges list
+# entries by `name` rather than replacing them. Adding a `value` therefore
+# produces an env entry carrying both, which the API server rejects:
+#
+#   Deployment.apps "ml-pipeline" is invalid:
+#   spec.template.spec.containers[0].env[1].valueFrom: Invalid value: "":
+#   may not be specified when `value` is not empty
+#
+# The bucket is already set the way the base intends - the configMapGenerator
+# in kustomization.yaml merges `bucketName` into pipeline-install-config - so
+# the override was redundant as well as invalid. Setting it here again would
+# reintroduce the conflict.

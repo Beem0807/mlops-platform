@@ -124,6 +124,28 @@ access keys" is achievable without patching KFP — the base overlay's
 `OBJECTSTORECONFIG_ACCESSKEY` / `SECRETACCESSKEY` env vars are removed rather
 than populated.
 
+Removing those env vars is not the whole job, though. The base also ships a
+Secret, `mlpipeline-minio-artifact`, holding `accesskey: minio` /
+`secretkey: minio123` for the object store that `patches/remove-seaweedfs.yaml`
+deletes, and `ml-pipeline-ui` reads it into `MINIO_ACCESS_KEY` /
+`MINIO_SECRET_KEY`. `patches/remove-static-credentials.yaml` deletes the Secret
+and those two env vars together — separately would leave the UI in
+`CreateContainerConfigError`. It is behaviour-neutral: the frontend defaults
+those two variables to the same literals in code, and for `s3://` artifacts it
+takes the `fromNodeProviderChain()` branch that *absent* credentials select.
+
+**One finding left deliberately unaddressed.** KFP's bundled MySQL runs with an
+empty root password — `mysql-secret` carries `password: ""` and the Deployment
+sets `MYSQL_ALLOW_EMPTY_PASSWORD: "true"`. That is upstream's default, not
+something this overlay introduces. It is reachable only from inside the
+`kubeflow` namespace, which the NetworkPolicy in `networkpolicy.yaml` fences —
+though note that fence is inert until the VPC CNI NetworkPolicy controller is
+enabled. Setting a real password means generating it, wiring it into
+`mysql-secret` and into the API server's `DBCONFIG_PASSWORD`, and handling the
+first-boot-versus-existing-volume case; worth doing, not done here. The
+`no literal credentials` check in `scripts/verify.py` skips empty values for
+exactly this reason, so this will not start failing CI on its own.
+
 ### 4. KFP hardcodes the `kubeflow` namespace, with a known gotcha
 
 The overlay sets `namespace: kubeflow` and carries this warning:
@@ -285,6 +307,25 @@ evidence, but confirming it requires pulling and running the image.
 
 Worth noting the chart's own bundled PostgreSQL points at
 `bitnamilegacy/postgresql`, which independently confirms the finding above.
+
+**One coupling to re-check on every chart bump.** `serviceMonitor.enabled: true`
+makes this chart append `--expose-prometheus=/mlflow/metrics` to the server
+command, at a path hardcoded in `templates/deployment.yaml`. MLflow calls
+`os.makedirs` on that path at import time, while the chart's default container
+securityContext sets `readOnlyRootFilesystem: true` and mounts only `/tmp` - so
+the two defaults are mutually incompatible and the pod crash-loops on
+`OSError: [Errno 30] Read-only file system: '/mlflow/metrics'`.
+
+`gitops/mlflow/mlflow.yaml` mounts an emptyDir there to resolve it. If a future
+chart version changes that hardcoded path, the mount stops matching and the
+crash loop returns, so the check on a bump is one command:
+
+```bash
+helm template mlflow community-charts/mlflow --version <new> --values <ours> \
+  | grep -e expose-prometheus -e 'mountPath: /mlflow'
+```
+
+The two paths must agree.
 
 **CloudNativePG was considered for PostgreSQL** (operator `v1.30.1`,
 `ghcr.io/cloudnative-pg/postgresql:17.6`, both properly versioned) and deferred.

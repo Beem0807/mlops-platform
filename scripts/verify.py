@@ -21,10 +21,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -337,6 +339,19 @@ def check_readme_test_counts() -> None:
     if not claimed:
         record(SKIP, "README test counts", "no counts listed")
         return
+    # Collecting imports every test module, so this needs pytest AND the test
+    # requirements. The verify job installs neither - it exists to report a
+    # broken invariant in seconds rather than after a 400 MB install. Without
+    # this probe, every file reports `actual=?` and the check fails with
+    # sixteen mismatches that are really one missing dependency.
+    probe = subprocess.run(
+        [sys.executable, "-m", "pytest", "--version"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    if probe.returncode != 0:
+        record(SKIP, f"README test counts ({len(claimed)} listed)",
+               "pytest is not installed for this interpreter")
+        return
     wrong = []
     for path in sorted((ROOT / "tests").glob("test_*.py")):
         done = subprocess.run(
@@ -344,7 +359,11 @@ def check_readme_test_counts() -> None:
             cwd=ROOT, capture_output=True, text=True, check=False,
         )
         found = re.search(r"^(\d+) test", done.stdout, re.M)
-        actual = found.group(1) if found else "?"
+        if not found:
+            reason = " ".join((done.stderr or done.stdout).split())[-120:]
+            wrong.append(f"{path.name}: could not collect ({reason})")
+            continue
+        actual = found.group(1)
         if claimed.get(path.name) != actual:
             wrong.append(f"{path.name}: README={claimed.get(path.name)} actual={actual}")
     record(FAIL if wrong else PASS, f"README test counts ({len(claimed)} listed)", "; ".join(wrong))
@@ -402,8 +421,6 @@ def check_digest_pins() -> None:
 KUBEFLOW_RENDER_PROPERTIES = [
     ("SeaweedFS absent", lambda t: "seaweedfs" not in t.lower(),
      "artifacts would go to in-cluster storage instead of S3, and KFP would look healthy"),
-    ("no static AWS credentials", lambda t: not re.search(r"(?i)(aws_access_key_id|secretkey|accesskey):", t),
-     "a long-lived key would end up in the cluster"),
     ("Argo useSDKCreds", lambda t: "useSDKCreds" in t and "true" in t,
      "the workflow controller could not assume the role"),
     ("IRSA role annotations present", lambda t: t.count("eks.amazonaws.com/role-arn") >= 3,
@@ -411,6 +428,152 @@ KUBEFLOW_RENDER_PROPERTIES = [
     ("NetworkPolicies present", lambda t: t.count("kind: NetworkPolicy") >= 1,
      "the namespace would be open"),
 ]
+
+
+def _argocd_equivalent_overlay() -> str:
+    """The overlay as ArgoCD renders it, not as `kustomize build` renders it.
+
+    Half the overlay lives in the ApplicationSet. `source.kustomize.patches`
+    carries the cluster-specific half - the region for the KFP launcher and the
+    IRSA annotation on six ServiceAccounts - because a static kustomization.yaml
+    cannot be templated from the ArgoCD cluster Secret and an ApplicationSet
+    can. ArgoCD appends those patches to the kustomization before building.
+
+    Rendering only `kustomize/kubeflow` therefore shows no role-arn annotation
+    at all, and asserting on that render would report a configuration that is
+    actually present as missing. So reproduce what ArgoCD does: copy the
+    overlay, append the inline patches, and build that.
+    """
+    import shutil as _shutil
+    import tempfile
+
+    import yaml
+
+    appset = yaml_load(ROOT / "gitops" / "kubeflow" / "kubeflow-pipelines.yaml")
+    patches = appset["spec"]["template"]["spec"]["source"]["kustomize"]["patches"]
+
+    # The generator's values, which ArgoCD substitutes before the build. Only
+    # the shape matters here - these assertions are about structure, not about
+    # which account the platform happens to be in.
+    substitutions = {
+        "{{ .values.region }}": "us-east-1",
+        "{{ .values.pipelineRoleArn }}": "arn:aws:iam::000000000000:role/placeholder",
+    }
+    rendered = yaml.safe_load(
+        _substitute(yaml.safe_dump(patches), substitutions)
+    )
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="kfp-argocd-"))
+    _shutil.copytree(ROOT / "kustomize" / "kubeflow", tmp / "kubeflow")
+    kfile = tmp / "kubeflow" / "kustomization.yaml"
+    kustomization = yaml.safe_load(kfile.read_text())
+    kustomization.setdefault("patches", []).extend(rendered)
+    kfile.write_text(yaml.safe_dump(kustomization, sort_keys=False))
+    return str(tmp / "kubeflow")
+
+
+def _substitute(text: str, pairs: dict) -> str:
+    for needle, value in pairs.items():
+        text = text.replace(needle, value)
+    return text
+
+
+def _static_credentials(rendered: str) -> list[str]:
+    """Literal credentials in the rendered output, as opposed to references.
+
+    This started as `re.search("(?i)(secretkey|accesskey):")` over the text,
+    which flagged `secretKey: signing-secret` - the *field name* inside a
+    secretKeyRef, naming a key in another Secret. A reference is the thing the
+    platform wants; only a literal value is a finding. So look at where a
+    literal can actually live: a Secret's own data, and an env var's `value`.
+    """
+    import base64
+    import binascii
+
+    import yaml
+
+    CREDENTIAL = re.compile(r"(?i)(access[_-]?key|secret[_-]?key|secret[_-]?access|password|token)$")
+    # A name ending in PASSWORD is not always a password. MYSQL_ALLOW_EMPTY_PASSWORD
+    # is a boolean, and KFP sets it; a boolean literal is a configuration choice,
+    # not a credential in the cluster.
+    BOOLEAN = {"true", "false", "1", "0", "yes", "no"}
+    problems = []
+
+    def is_literal_credential(value) -> bool:
+        text = "" if value is None else str(value)
+        return bool(text) and text.lower() not in BOOLEAN
+    for doc in yaml.safe_load_all(rendered):
+        if not doc:
+            continue
+        if doc.get("kind") == "Secret":
+            for field in ("data", "stringData"):
+                for key, value in (doc.get(field) or {}).items():
+                    if not CREDENTIAL.search(key):
+                        continue
+                    shown = value
+                    if field == "data":
+                        try:
+                            shown = base64.b64decode(value).decode()
+                        except (binascii.Error, UnicodeDecodeError, ValueError):
+                            shown = "<non-utf8>"
+                    # An empty password is a weak configuration, not a credential
+                    # that leaked into git. KFP's bundled MySQL ships one; see
+                    # docs/compatibility.md.
+                    if not is_literal_credential(shown):
+                        continue
+                    problems.append(
+                        f"Secret/{doc['metadata']['name']} carries a literal {key}"
+                        + (f" = {shown}" if len(str(shown)) < 24 else "")
+                    )
+            continue
+        spec = doc.get("spec", {})
+        pod = (spec.get("template") or {}).get("spec") or {}
+        for container in (pod.get("containers") or []) + (pod.get("initContainers") or []):
+            for entry in container.get("env") or []:
+                if (
+                    "value" in entry
+                    and CREDENTIAL.search(entry.get("name", ""))
+                    and is_literal_credential(entry["value"])
+                ):
+                    problems.append(
+                        f"{doc['kind']}/{doc['metadata']['name']}:{container['name']} "
+                        f"env {entry['name']} is set to a literal value"
+                    )
+    return problems
+
+
+def _env_merge_conflicts(rendered: str) -> list[str]:
+    """A strategic-merge patch MERGES a list entry; it does not replace it.
+
+    Setting `value` on an env var the base defines with `valueFrom` leaves an
+    entry carrying both. kustomize renders it without complaint and the API
+    server then rejects the whole Deployment:
+
+      spec.template.spec.containers[0].env[1].valueFrom: Invalid value: "":
+      may not be specified when `value` is not empty
+
+    Deleting the inherited field needs `valueFrom: null`, or - usually better -
+    the value belongs wherever the base reads it from.
+    """
+    import yaml
+
+    kinds = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
+    problems = []
+    for doc in yaml.safe_load_all(rendered):
+        if not doc or doc.get("kind") not in kinds:
+            continue
+        spec = doc.get("spec", {})
+        pod = spec.get("template", {}).get("spec") or spec.get("jobTemplate", {}).get(
+            "spec", {}).get("template", {}).get("spec", {})
+        for container in (pod.get("containers") or []) + (pod.get("initContainers") or []):
+            for entry in container.get("env") or []:
+                if "value" in entry and "valueFrom" in entry:
+                    problems.append(
+                        f"{doc['kind']}/{doc['metadata']['name']}:{container['name']} "
+                        f"env {entry['name']} has both value and valueFrom "
+                        "(a strategic-merge patch merged rather than replaced it)"
+                    )
+    return problems
 
 
 def check_kubeflow_render() -> None:
@@ -421,18 +584,43 @@ def check_kubeflow_render() -> None:
     checked for the properties the patches are meant to produce. Run on every
     KFP version bump; see docs/compatibility.md.
     """
-    if not shutil.which("kustomize"):
-        record(SKIP, "kubeflow overlay renders correctly", "kustomize not installed")
+    overlay = _argocd_equivalent_overlay()
+    # kubectl renders kustomize overlays too, and is far likelier to be present.
+    # Preferring the standalone binary and skipping otherwise is how this check
+    # came to skip in CI while the overlay was emitting an invalid Deployment.
+    if shutil.which("kustomize"):
+        argv = ["kustomize", "build", "--enable-helm", overlay]
+    elif shutil.which("kubectl"):
+        argv = ["kubectl", "kustomize", overlay]
+    else:
+        record(SKIP, "kubeflow overlay renders correctly", "neither kustomize nor kubectl installed")
         return
-    done = subprocess.run(
-        ["kustomize", "build", "--enable-helm", str(ROOT / "kustomize" / "kubeflow")],
-        capture_output=True, text=True, check=False,
-    )
+    # The overlay's base is `github.com/kubeflow/pipelines//...?ref=2.18.0`, so
+    # rendering it clones a repository. That fails transiently, and a fetch
+    # failure is not a render failure - reporting it as one would fail a pull
+    # request for a GitHub hiccup and point the reader at the patches.
+    for attempt in (1, 2):
+        done = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if done.returncode == 0:
+            break
+        if attempt == 1:
+            time.sleep(3)
     if done.returncode != 0:
-        record(FAIL, "kubeflow overlay renders", (done.stderr or "").strip().splitlines()[-1:][0] if done.stderr.strip() else "non-zero exit")
+        err = " ".join((done.stderr or "").split())[-200:] or "non-zero exit"
+        fetch_failed = done.returncode == 128 or any(
+            s in err.lower() for s in ("exit status 128", "could not read", "connection",
+                                       "timeout", "temporary failure", "unable to access")
+        )
+        record(
+            SKIP if fetch_failed else FAIL,
+            "kubeflow overlay renders",
+            f"could not fetch the remote base: {err}" if fetch_failed else err,
+        )
         return
     rendered = done.stdout
     failed = [f"{name} ({why})" for name, test, why in KUBEFLOW_RENDER_PROPERTIES if not test(rendered)]
+    failed += _static_credentials(rendered)
+    failed += _env_merge_conflicts(rendered)
     record(FAIL if failed else PASS, "kubeflow overlay renders correctly", "; ".join(failed))
 
 
@@ -460,6 +648,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="Print the checks and exit.")
     parser.add_argument("--json", action="store_true", help="Machine-readable output.")
+    parser.add_argument(
+        "--only", metavar="NAME", action="append",
+        help="Run only the checks whose name contains NAME. Repeatable. "
+             "Lets a job run the one check its environment can satisfy - the "
+             "README test counts need the test requirements, which the fast "
+             "verify job does not install.",
+    )
     args = parser.parse_args()
 
     if args.list:
@@ -475,7 +670,20 @@ def main() -> int:
         print("pyyaml is required: pip install pyyaml", file=sys.stderr)
         return 1
 
-    for check in CHECKS:
+    selected = CHECKS
+    if args.only:
+        # Accept both `--only a --only b` and `--only a,b`; typing the comma
+        # is the natural guess and failing on it teaches nothing.
+        names = [
+            part.strip().lower().replace("-", " ").replace(" ", "_")
+            for value in args.only for part in value.split(",") if part.strip()
+        ]
+        selected = [c for c in CHECKS if any(n in c.__name__.lower() for n in names)]
+        if not selected:
+            print(f"--only matched no checks: {args.only}", file=sys.stderr)
+            return 1
+
+    for check in selected:
         try:
             check()
         except Exception as error:  # noqa: BLE001 - a check that crashes is a failure
