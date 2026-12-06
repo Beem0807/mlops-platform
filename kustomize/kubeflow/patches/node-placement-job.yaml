@@ -1,0 +1,24 @@
+# Same placement as patches/node-placement.yaml, for Jobs.
+#
+# A separate file because the patch has to declare `kind: Job` to merge against
+# a Job, and `ml-pipeline-ui-signing-key-init` cannot be named - kustomize
+# appends a content hash to it, so only a kind selector matches.
+#
+# It matters as much as the Deployments: ml-pipeline-ui will not start until the
+# signing key Secret this Job creates exists, so a Pending Job stalls the UI
+# with an error that points at the Secret rather than at scheduling.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: placeholder-selected-by-target
+spec:
+  template:
+    spec:
+      nodeSelector:
+        app: workload
+
+      tolerations:
+        - key: app
+          operator: Equal
+          value: workload
+          effect: NoSchedule

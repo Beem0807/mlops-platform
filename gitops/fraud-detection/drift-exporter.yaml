@@ -125,6 +125,17 @@ spec:
                         app.kubernetes.io/part-of: mlops-platform
                     spec:
                       serviceAccountName: fraud-detection-drift-exporter
+                      # Every node in the cluster is tainted - app=core on the core
+                      # group, app=workload on the Karpenter pool - so a pod without a
+                      # toleration is not short of capacity, it is unschedulable, and
+                      # nothing scales to fix it.
+                      nodeSelector:
+                        app: workload
+                      tolerations:
+                        - key: app
+                          operator: Equal
+                          value: workload
+                          effect: NoSchedule
                       securityContext:
                         runAsNonRoot: true
                         runAsUser: 1000

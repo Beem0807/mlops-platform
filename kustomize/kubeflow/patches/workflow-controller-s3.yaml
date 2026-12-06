@@ -22,3 +22,37 @@ data:
       endpoint: s3.amazonaws.com
       insecure: false
       useSDKCreds: true
+
+  # ── Node placement for every pipeline STEP pod ──────────────────────────────
+  #
+  # patches/node-placement.yaml covers the thirteen KFP Deployments. It does
+  # nothing for step pods, which do not exist as manifests - the workflow
+  # controller creates them per run from the compiled pipeline. They would be
+  # Pending for exactly the same reason: every node is tainted and a step pod
+  # tolerates nothing.
+  #
+  # workflowDefaults is the one lever that reaches all of them without editing
+  # pipeline code, so a pipeline compiled by anyone - the SDK, the UI, a
+  # recurring run - lands correctly.
+  #
+  # The ttlStrategy and templateDefaults blocks are reproduced from the base
+  # verbatim. A ConfigMap value is a string, so a strategic-merge patch replaces
+  # it whole rather than merging into it; omitting them here would silently drop
+  # the 1 h cleanup and the retry-on-error policy.
+  workflowDefaults: |
+    spec:
+      ttlStrategy:
+        secondsAfterCompletion: 3600
+        secondsAfterSuccess: 3600
+        secondsAfterFailure: 3600
+      templateDefaults:
+        retryStrategy:
+          limit: '2'
+          retryPolicy: OnError
+      nodeSelector:
+        app: workload
+      tolerations:
+        - key: app
+          operator: Equal
+          value: workload
+          effect: NoSchedule

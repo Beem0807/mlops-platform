@@ -149,6 +149,23 @@ spec:
                   cpu: 300m
                   memory: 512Mi
 
+            # ── The fourth component, easy to miss ──────────────────────────
+            # startupapicheck is a Job, not a Deployment, so it is absent from
+            # the three blocks above and inherits nothing from them. It runs as
+            # a Helm post-install hook and blocks the sync until it succeeds -
+            # and with no toleration it cannot schedule on either node pool, so
+            # the whole cert-manager Application hangs on a Pending Job rather
+            # than reporting a failure. KServe then never gets its webhook
+            # caBundle, which looks like a KServe problem two waves later.
+            startupapicheck:
+              nodeSelector:
+                app: workload
+              tolerations:
+                - key: app
+                  operator: Equal
+                  value: workload
+                  effect: NoSchedule
+
             # No Prometheus scraping. cert-manager here is internal plumbing for
             # one consumer, and a ServiceMonitor would add a dashboard nobody
             # reads. Enable if certificate expiry ever needs alerting.
