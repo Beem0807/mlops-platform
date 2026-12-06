@@ -42,9 +42,11 @@ jobs:
           python-version: '3.12'
 
       - name: Install kustomize
-        # Not strictly required - verify.py skips the render check without it -
-        # but that check covers the one failure mode kustomize itself hides: a
-        # patch whose target matches nothing is silently ignored.
+        # Not strictly required: verify.py falls back to `kubectl kustomize`,
+        # which is preinstalled on GitHub's runners. Pinning kustomize here
+        # means the check renders with the same tool and version a reader runs
+        # locally. The check covers the one failure mode kustomize itself
+        # hides: a patch whose target matches nothing is silently ignored.
         run: |
           set -euo pipefail
           curl -sS -L -o /tmp/kustomize.tar.gz \
@@ -86,11 +88,42 @@ jobs:
         # keeps DVC in its own virtualenv. Same trick here: a separate venv,
         # only its binary on PATH, so the worker integration tests run instead
         # of skipping.
+        #
+        # Symlink the one binary rather than adding the venv's bin directory.
+        # $GITHUB_PATH entries are PREPENDED, and a venv's bin holds python,
+        # python3 and pip as well as dvc - so putting the directory on PATH
+        # shadows the interpreter setup-python just configured, and the next
+        # step fails with:
+        #
+        #   /tmp/dvcvenv/bin/python3: No module named pytest
+        #
+        # which reads like a missing dependency rather than a PATH problem.
         run: |
           set -euo pipefail
           python3 -m venv /tmp/dvcvenv
           /tmp/dvcvenv/bin/python -m pip install --quiet 'dvc[s3]==3.67.1'
-          echo "/tmp/dvcvenv/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/dvcbin
+          ln -s /tmp/dvcvenv/bin/dvc /tmp/dvcbin/dvc
+          echo "/tmp/dvcbin" >> "$GITHUB_PATH"
+
+      - name: Confirm the interpreter was not shadowed
+        # The failure this guards is silent in the other direction too: if the
+        # venv's python wins, pytest runs against the wrong site-packages or
+        # not at all.
+        run: |
+          set -euo pipefail
+          dvc --version
+          python3 -c 'import pytest, sys; print(sys.executable, pytest.__version__)'
 
       - name: pytest
         run: python3 -m pytest -q
+
+      - name: README test counts
+        # The verify job cannot run this check. Counting tests means collecting
+        # them, collecting imports every test module, and that needs the test
+        # requirements that job deliberately does not install - so it skips
+        # there and is enforced here, where they exist.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'PyYAML==6.0.3'
+          python3 scripts/verify.py --only readme_test_counts

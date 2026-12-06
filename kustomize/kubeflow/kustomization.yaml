@@ -54,6 +54,13 @@ patches:
   # object-store config, separate from the API server's.
   - path: patches/workflow-controller-s3.yaml
 
+  # ── Delete the MinIO credential Secret and its two consumers ────────────────
+  # The base ships accesskey=minio / secretkey=minio123 for the object store
+  # removed above. See the file - removing it is behaviour-neutral because the
+  # frontend defaults to the same values and uses the AWS provider chain for
+  # s3:// artifacts.
+  - path: patches/remove-static-credentials.yaml
+
 configMapGenerator:
   # defaultPipelineRoot is where v2 pipelines write artifacts. Without it KFP
   # falls back to minio://mlpipeline/v2/artifacts - which, with SeaweedFS

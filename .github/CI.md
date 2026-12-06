@@ -25,14 +25,18 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 16 repo invariants (below) |
+| `scripts/verify.py` | 17 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
-Installs `kustomize` so the overlay render check runs rather than skipping.
+Installs `kustomize` so the overlay render check uses it; without it the check falls back to `kubectl kustomize` rather than skipping. Preferring the standalone binary and skipping otherwise is how this check came to skip in CI while the overlay was emitting a Deployment the API server rejected.
 
 ### Job: `test`
 
-Installs [`requirements/test.txt`](../applications/fraud-detection/requirements/test.txt) and runs `pytest`. Also installs the DVC CLI into a **separate virtualenv** and puts only its binary on `PATH` — `dvc[s3]` and `boto3` cannot co-resolve, which is why `pipeline.Dockerfile` isolates it the same way. Without that, the worker integration tests skip.
+Installs [`requirements/test.txt`](../applications/fraud-detection/requirements/test.txt) and runs `pytest`. Also installs the DVC CLI into a **separate virtualenv** and symlinks only its binary onto `PATH` — `dvc[s3]` and `boto3` cannot co-resolve, which is why `pipeline.Dockerfile` isolates it the same way. Without that, the worker integration tests skip.
+
+**Symlink the binary, never the venv's `bin` directory.** `$GITHUB_PATH` entries are *prepended*, and a venv's `bin` holds `python`, `python3` and `pip` as well as `dvc` — so adding the directory shadows the interpreter `setup-python` configured, and the next step fails with `/tmp/dvcvenv/bin/python3: No module named pytest`, which reads like a missing dependency rather than a `PATH` problem. A step after it asserts `python3` still resolves to the right interpreter and that `dvc` resolves at all, so the shadowing cannot come back silently.
+
+The job then runs `verify.py --only readme_test_counts`. That one check cannot live in the `verify` job: counting tests means collecting them, collecting imports every test module, and that needs the test requirements the fast job deliberately does not install — so it skips there and is enforced here.
 
 Split into two jobs so a broken invariant reports in seconds rather than after a 400 MB install.
 
@@ -60,7 +64,9 @@ Every check guards a **silent** failure — one that would not announce itself a
 | every ApplicationSet declares a destination | an Application with no destination lands wherever ArgoCD defaults, or is rejected by the AppProject - and the rejection names the project, not the file |
 | workflows parse | a YAML slip in `.github/workflows/` disables the workflow silently; GitHub does not report a file it cannot read |
 | README sync waves match the manifests | a wave edited in one place and not the other, so the documented ordering is not the deployed ordering |
-| the kubeflow overlay renders correctly | a kustomize patch whose target matches nothing is **silently ignored** — `kustomize build` succeeding proves only that the patched objects still exist, never that the result is still correct |
+| the kubeflow overlay renders correctly | a kustomize patch whose target matches nothing is **silently ignored** - `kustomize build` succeeding proves only that the patched objects still exist, never that the result is still correct. Rendered against the **ArgoCD-equivalent** overlay (the inline `source.kustomize.patches` from the ApplicationSet appended), because the IRSA annotations live there and a bare `kustomize build` shows none of them |
+| no literal credentials in the rendered overlay | the KFP base ships `accesskey: minio` / `secretkey: minio123`; a Secret holding a literal, rather than a reference, is the finding |
+| no env var with both `value` and `valueFrom` | a strategic-merge patch MERGES a list entry rather than replacing it, so overriding a `valueFrom` var with a `value` produces an entry carrying both - which kustomize renders happily and the API server rejects outright |
 
 `pin-images.py --check` is reported but never fatal: before the first build nothing is pinned, so failing on it would fail the very first pull request by design.
 

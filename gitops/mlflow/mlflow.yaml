@@ -190,6 +190,44 @@ spec:
               enabled: true
               namespace: monitoring
               interval: 30s
+
+            # ── A writable directory for the metrics the line above asks for ─
+            #
+            # `serviceMonitor.enabled` does two things in this chart, and only
+            # one of them is a ServiceMonitor. It also appends
+            #
+            #   --expose-prometheus=/mlflow/metrics
+            #
+            # to the server command, at a path hardcoded in the template. That
+            # is prometheus_client's multiprocess directory, and MLflow calls
+            # `os.makedirs` on it at import time - before the server starts,
+            # before any probe, in every uvicorn worker.
+            #
+            # The chart's own default container securityContext sets
+            # `readOnlyRootFilesystem: true` and mounts exactly one writable
+            # path, /tmp. So enabling the ServiceMonitor without this volume
+            # crash-loops the pod on
+            #
+            #   OSError: [Errno 30] Read-only file system: '/mlflow/metrics'
+            #
+            # which names a filesystem and a path and mentions neither metrics
+            # nor the setting that asked for them.
+            #
+            # emptyDir rather than a PVC: these are per-process scratch files
+            # keyed by pid, and prometheus_client aggregates whatever it finds
+            # there. Carrying them across a pod's life would mean reporting
+            # metrics from processes that no longer exist, so a volume that
+            # outlives the pod would be wrong, not just wasteful.
+            # The pod's fsGroup (1000) makes the volume group-writable and is
+            # added to the container's supplementary groups, so the chart's
+            # runAsUser 1001 can write to it.
+            extraVolumes:
+              - name: prometheus-metrics
+                emptyDir: {}
+
+            extraVolumeMounts:
+              - name: prometheus-metrics
+                mountPath: /mlflow/metrics
       destination:
         server: '{{.server}}'
         namespace: mlops-system
