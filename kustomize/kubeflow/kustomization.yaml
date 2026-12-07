@@ -34,6 +34,10 @@ resources:
   # there is - see the file for the full reasoning.
   - networkpolicy.yaml
 
+  # The cache webhook's certificate, issued by cert-manager because KFP's own
+  # cache-deployer cannot get a CSR signed on EKS. See the file.
+  - cache-webhook-cert.yaml
+
 patches:
   # ── Remove SeaweedFS ────────────────────────────────────────────────────────
   # KFP 2.18.0 ships SeaweedFS as its default object store - MinIO in older
@@ -75,6 +79,12 @@ patches:
   - path: patches/node-placement-job.yaml
     target:
       kind: Job
+
+  # ── Drop the cache-deployer ─────────────────────────────────────────────────
+  # It exists to create the cert that cache-webhook-cert.yaml now creates, and
+  # on EKS its self-approved kubelet-serving CSR is never signed, so it exits 1
+  # and restarts forever.
+  - path: patches/remove-cache-deployer.yaml
 
 configMapGenerator:
   # defaultPipelineRoot is where v2 pipelines write artifacts. Without it KFP

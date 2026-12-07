@@ -474,6 +474,11 @@ KUBEFLOW_RENDER_PROPERTIES = [
      "steps would fail on artifact upload with a 403"),
     ("NetworkPolicies present", lambda t: t.count("kind: NetworkPolicy") >= 1,
      "the namespace would be open"),
+    ("cache-deployer removed", lambda t: "cache-deployer-deployment" not in t,
+     "its self-approved kubelet-serving CSR is never signed on EKS, so it exits 1 and restarts forever"),
+    ("cache webhook cert issued by cert-manager",
+     lambda t: "cert-manager.io/inject-ca-from" in t and "secretName: webhook-server-tls" in t,
+     "cache-server would sit in MountVolume.SetUp failed for secret webhook-server-tls"),
 ]
 
 

@@ -1,0 +1,18 @@
+# Remove the cache-deployer.
+#
+# Its only job is to produce the TLS certificate and the webhook config that
+# cache-webhook-cert.yaml now provides, and on EKS it cannot do the first:
+# the CSR it approves is never signed, so it exits 1 and the Deployment
+# restarts forever. See cache-webhook-cert.yaml for the full chain.
+#
+# The ServiceAccount, Role and RoleBinding are deliberately LEFT in place.
+# They come from base/cache-deployer and base/cache-deployer/cluster-scoped,
+# cost nothing unused, and keeping them means a future KFP release that fixes
+# its own certificate handling can be adopted by deleting two files here
+# rather than by rediscovering which RBAC it needed.
+$patch: delete
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache-deployer-deployment
+  namespace: kubeflow

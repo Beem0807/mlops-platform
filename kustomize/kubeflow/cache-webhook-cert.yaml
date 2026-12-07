@@ -1,0 +1,124 @@
+# The cache webhook's TLS certificate, issued by cert-manager instead of by
+# KFP's cache-deployer.
+#
+# ── Why the upstream deployer cannot work on EKS ─────────────────────────────
+#
+# `cache-deployer` runs backend/src/cache/deployer/webhook-create-signed-cert.sh,
+# which asks Kubernetes itself to sign a serving certificate:
+#
+#   csrName=cache-server.kubeflow
+#   signerName: kubernetes.io/kubelet-serving
+#   CN=system:node:cache-server.kubeflow.svc;/O=system:nodes
+#   requestor: system:serviceaccount:kubeflow:kubeflow-pipelines-cache-deployer-sa
+#
+# On EKS that certificate is never issued. The script approves its own CSR -
+# which succeeds, because approval is only an API condition - and then polls
+# `.status.certificate` ten times before giving up:
+#
+#   certificatesigningrequest.certificates.k8s.io/cache-server.kubeflow approved
+#   ERROR: After approving csr cache-server.kubeflow, the signed certificate
+#   did not appear on the resource. Giving up after 10 attempts.
+#
+# EKS's signer for `kubernetes.io/kubelet-serving` issues only to real kubelets,
+# validating the requested names against an actual EC2 instance. A
+# ServiceAccount asking for `cache-server.kubeflow.svc` matches no instance, so
+# it is approved and never signed. AWS documents a different signer,
+# `beta.eks.amazonaws.com/app-serving`, as the route for workload serving
+# certificates - which the script does not use and cannot be told to use,
+# because it is baked into the image.
+#
+# The script is not wrong; it assumes a cluster whose kube-controller-manager
+# signs whatever an approver approves. EKS's is managed and does not.
+#
+# ── Why cert-manager ─────────────────────────────────────────────────────────
+#
+# The platform already runs it, at sync wave 0, for exactly this job: KServe's
+# six webhook configurations get their certificates the same way, and
+# gitops/cert-manager/cert-manager.yaml calls the cainjector "required, not
+# optional" for that reason. So this introduces no new component - it uses one
+# already present three waves earlier, and replaces a script that cannot
+# succeed here with the mechanism the rest of the platform uses.
+#
+# patches/remove-cache-deployer.yaml deletes the Deployment. Leaving it would
+# crash-loop forever, and on the one occasion it did succeed it would fight
+# cert-manager over the same Secret.
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: kubeflow-cache-selfsigned
+spec:
+  # Self-signed is correct here, not a shortcut. The only consumer is the
+  # MutatingWebhookConfiguration below, and its trust comes from the caBundle
+  # the cainjector copies in - not from any public chain. A real CA would add
+  # an authority to manage for a certificate nothing outside the cluster sees.
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: cache-server-tls
+spec:
+  # The name the deployer's script would have used, and the name
+  # cache-server's Deployment mounts as volume `webhook-tls-certs`. It must
+  # match exactly or the pod stays in:
+  #   MountVolume.SetUp failed for volume "webhook-tls-certs":
+  #   secret "webhook-server-tls" not found
+  secretName: webhook-server-tls
+  issuerRef:
+    name: kubeflow-cache-selfsigned
+    kind: Issuer
+  # Both forms: the API server addresses the webhook by the service DNS name,
+  # and which of the two it uses depends on the cluster's resolution.
+  dnsNames:
+    - cache-server.kubeflow.svc
+    - cache-server.kubeflow.svc.cluster.local
+  duration: 8760h    # 1 year
+  renewBefore: 720h  # rotate 30 days out; cert-manager rewrites the Secret and
+                     # the cainjector updates the caBundle to match
+  usages:
+    - server auth
+    - digital signature
+    - key encipherment
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  # cache-webhook-<namespace>, the name the deployer's template produces. Kept
+  # identical so a future KFP version that fixes its own certificate handling
+  # adopts this object rather than creating a second one.
+  name: cache-webhook-kubeflow
+  annotations:
+    # The cainjector watches this annotation and writes the Certificate's CA
+    # into every webhook's caBundle. This is why caBundle is absent below -
+    # writing a placeholder would be overwritten, and writing nothing is what
+    # the annotation expects.
+    cert-manager.io/inject-ca-from: kubeflow/cache-server-tls
+webhooks:
+  # Reproduced from backend/src/cache/deployer/cache-webhook-config.v1.yaml.template
+  # at tag 2.18.0, with ${NAMESPACE} resolved and ${CA_BUNDLE} delegated to the
+  # cainjector. Re-check this file on a KFP version bump: a rule that drifts
+  # from upstream silently changes which pods get cache lookups.
+  - name: cache-server.kubeflow.svc
+    clientConfig:
+      service:
+        name: cache-server
+        namespace: kubeflow
+        path: /mutate
+    # Ignore, from upstream. The cache is an optimisation: if cache-server is
+    # down or its certificate is mid-rotation, pod creation must still succeed.
+    # Fail would turn a cache outage into an inability to run any pipeline.
+    failurePolicy: Ignore
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+    sideEffects: None
+    timeoutSeconds: 5
+    # Only pods KFP has labelled for caching are sent to the webhook - which is
+    # what keeps a cache outage away from every other pod in the namespace.
+    objectSelector:
+      matchLabels:
+        pipelines.kubeflow.org/cache_enabled: "true"
+    admissionReviewVersions: ["v1beta1"]
