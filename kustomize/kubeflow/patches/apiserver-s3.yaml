@@ -1,17 +1,53 @@
 # Point the KFP API server at S3 instead of SeaweedFS.
 #
-# The four deletions matter more than the additions:
+# ── The credential deletions ────────────────────────────────────────────────
 #
-#   OBJECTSTORECONFIG_HOST / _PORT  hardcoded to seaweedfs.kubeflow:9000 in the
-#                                   base. Removing them lets the AWS SDK resolve
-#                                   the real S3 endpoint for the region.
-#   OBJECTSTORECONFIG_ACCESSKEY     sourced from the mlpipeline-minio-artifact
-#   OBJECTSTORECONFIG_SECRETACCESSKEY Secret. Removing them is what makes the SDK
-#                                   fall through to the IRSA web identity token
-#                                   instead of a static key pair.
+#   OBJECTSTORECONFIG_ACCESSKEY       sourced from the mlpipeline-minio-artifact
+#   OBJECTSTORECONFIG_SECRETACCESSKEY Secret. Removing them is what makes the
+#                                     SDK fall through to the IRSA web identity
+#                                     token instead of a static key pair.
 #
-# Leaving either credential var in place means KFP authenticates to S3 with
-# SeaweedFS's local credentials and every artifact write fails with 403.
+# Leaving either in place means KFP authenticates to S3 with SeaweedFS's local
+# credentials and every artifact write fails with 403. Both-empty is explicitly
+# supported - backend/src/apiserver/client_manager/client_manager.go:
+#
+#     if (accessKey == "" && secretKey != "") || (accessKey != "" && secretKey == "") {
+#         return fmt.Errorf("...must both be set or both be empty")
+#     }
+#
+#   // When accessKey and secretKey are empty, it uses the default credential
+#   // chain (supports IRSA, environment variables, instance profiles, etc.)
+#
+# ── HOST and PORT, and the mistake that was here ────────────────────────────
+#
+# An earlier version of this file deleted OBJECTSTORECONFIG_HOST too, on the
+# theory that an absent host lets the SDK resolve the endpoint itself. It does
+# not. The same file validates:
+#
+#     if host == "" {
+#         return fmt.Errorf("ObjectStoreConfig.Host is required")
+#     }
+#
+# and the API server aborts at startup:
+#
+#     Failed to initialize ClientManager: failed to initialize object store:
+#     failed to build config from environment variables:
+#     ObjectStoreConfig.Host is required
+#
+# which then strands ml-pipeline-persistenceagent and
+# ml-pipeline-scheduledworkflow at Init:0/1 - their `wait-for-ml-pipeline` init
+# container polls the API server's port and never sees it open.
+#
+# PORT stays deleted: an empty port leaves `endpoint = host`, and
+# newS3BucketClient prefixes the scheme from Secure, giving
+# https://s3.<region>.amazonaws.com. Setting 443 would also work and says less.
+#
+# HOST is set by the ApplicationSet rather than here, because it is
+# region-specific. The regional endpoint matters: the client sets
+# UsePathStyle=true, and a path-style request to the global s3.amazonaws.com
+# for a bucket in another region is answered with a redirect the SDK does not
+# follow. OBJECTSTORECONFIG_REGION is appended there for the same reason -
+# unset, it defaults to us-east-1 and signing fails for every other region.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

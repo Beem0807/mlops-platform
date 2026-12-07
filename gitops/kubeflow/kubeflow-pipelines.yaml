@@ -70,6 +70,41 @@ spec:
                         credentials:
                           fromEnv: true
 
+            # ── The API server's S3 endpoint and region ─────────────────────
+            #
+            # patches/apiserver-s3.yaml deletes the SeaweedFS host, port and
+            # credentials. The credentials stay gone - empty keys are what
+            # select the IRSA chain - but KFP *requires* a host:
+            #
+            #   ObjectStoreConfig.Host is required
+            #
+            # and aborts at startup without one. It cannot be set in the
+            # overlay because it is region-specific, and it must be the
+            # REGIONAL endpoint: the client sets UsePathStyle=true, and a
+            # path-style request to the global s3.amazonaws.com for a bucket in
+            # another region gets a redirect the AWS SDK does not follow.
+            #
+            # Region is appended for the same reason. Left unset,
+            # buildConfigFromEnvVars defaults it to us-east-1 and every request
+            # is signed for the wrong region.
+            #
+            # `env/-` appends, so neither patch depends on an env var's index -
+            # which shifts whenever the base adds or removes one.
+            - target:
+                kind: Deployment
+                name: ml-pipeline
+              patch: |-
+                - op: add
+                  path: /spec/template/spec/containers/0/env/-
+                  value:
+                    name: OBJECTSTORECONFIG_HOST
+                    value: s3.{{ .values.region }}.amazonaws.com
+                - op: add
+                  path: /spec/template/spec/containers/0/env/-
+                  value:
+                    name: OBJECTSTORECONFIG_REGION
+                    value: {{ .values.region }}
+
             # ── IRSA on the six ServiceAccounts that touch S3 ───────────────
             # KFP creates sixteen. The other ten - mysql, metadata-grpc-server,
             # the signing-key init job and friends - never call AWS and are

@@ -188,7 +188,7 @@ gitops/                         EVERYTHING DEPLOYED. ArgoCD syncs this path, rec
   postgres/                     MLflow backend store                   (wave 1)
   keda/                         Ingestion identity + SQS ScaledJob     (waves 2, 3)
   mlflow/                       Tracking server + model registry       (wave 3)
-  kubeflow/                     Points at the Kustomize overlay below  (wave 3)
+  kubeflow/                     Cluster-scoped CRDs + the overlay below (waves 2, 3)
   kserve/                       CRDs, controller, serving runtimes  (waves 1, 2, 3)
   monitoring/                   PrometheusRule + Grafana dashboard     (wave 22)
                                 -> gitops/monitoring/README.md documents every

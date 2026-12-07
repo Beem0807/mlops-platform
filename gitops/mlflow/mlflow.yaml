@@ -173,6 +173,9 @@ spec:
                 drop:
                   - ALL
 
+            extraArgs:
+              workers: "1"
+
             # ── Observability ───────────────────────────────────────────────
             # Scraped by the EKS platform's existing Prometheus - no monitoring
             # stack is deployed here. The chart places the ServiceMonitor in the

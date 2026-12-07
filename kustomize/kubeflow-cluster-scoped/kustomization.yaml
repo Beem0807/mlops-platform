@@ -1,0 +1,73 @@
+# Kubeflow Pipelines' cluster-scoped half.
+#
+# ── Why this directory exists ────────────────────────────────────────────────
+#
+# Installing standalone KFP is TWO kustomize applies, not one. The upstream
+# README's order is:
+#
+#     kubectl apply -k cluster-scoped-resources
+#     kubectl wait --for condition=established crd/applications.app.k8s.io
+#     kubectl apply -k env/platform-agnostic
+#
+# `env/platform-agnostic` pulls in `base/cache-deployer`, whose kustomization
+# lists only the role, rolebinding and deployment - its `cluster-scoped/`
+# sibling, holding the ServiceAccount and the ClusterRole/Binding, is reachable
+# ONLY from `cluster-scoped-resources`. Likewise every Argo CRD.
+#
+# Deploying the second apply alone therefore produces three failures that name
+# three unrelated things:
+#
+#   cache-deployer   pods ... is forbidden: error looking up service account
+#                    kubeflow/kubeflow-pipelines-cache-deployer-sa: not found
+#   workflow-ctrl    Failed to init managers: the server could not find the
+#                    requested resource (get workflows.argoproj.io)
+#   scheduledworkflow / viewer-crd controllers: the same, for their own CRDs
+#
+# None of them says "you skipped an apply".
+#
+# ── Why not just add it to kustomize/kubeflow ─────────────────────────────────
+#
+# Separate Application, earlier sync wave, same shape as kserve-crds (wave 1)
+# versus kserve (wave 2). A CRD and the controller that lists it cannot be in
+# one wave and be relied upon: the controller starts, fails its informer sync
+# and crash-loops until something restarts it.
+#
+# ── What is deliberately NOT taken from upstream ─────────────────────────────
+#
+# `cluster-scoped-resources` also carries `namespace.yaml`. The platform owns
+# namespaces - charts/namespaces creates kubeflow at wave -1 - and two owners
+# of one Namespace is an ArgoCD conflict, so the four sub-paths are listed
+# individually rather than taking the directory wholesale.
+#
+# The upstream `replacements` block is dropped with it: its only target is
+# `select: kind: Namespace`, which is the object not being taken.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kubeflow
+
+resources:
+  # Argo Workflows CRDs: workflows, cronworkflows, workflowtemplates,
+  # clusterworkflowtemplates, workfloweventbindings, workflowtasksets,
+  # workflowtaskresults, workflowartifactgctasks.
+  - github.com/kubeflow/pipelines/manifests/kustomize/third-party/argo/installs/namespace/cluster-scoped?ref=2.18.0
+
+  # scheduledworkflows.kubeflow.org and viewers.kubeflow.org, plus the
+  # cluster RBAC the API server needs.
+  - github.com/kubeflow/pipelines/manifests/kustomize/base/pipeline/cluster-scoped?ref=2.18.0
+
+  # kubeflow-pipelines-cache-deployer-sa, and its ClusterRole/Binding. The
+  # upstream comment calls the SA's placement here a HACK: it is not a
+  # cluster-scoped object, but being here lets kustomize namespace the
+  # ClusterRoleBinding's subject reference.
+  - github.com/kubeflow/pipelines/manifests/kustomize/base/cache-deployer/cluster-scoped?ref=2.18.0
+
+  # applications.app.k8s.io. Nothing here creates an Application CR - verified
+  # by rendering platform-agnostic, which emits none - but the CRD is part of
+  # the documented install and costs one object.
+  - github.com/kubeflow/pipelines/manifests/kustomize/third-party/application/cluster-scoped?ref=2.18.0
+
+labels:
+  - includeSelectors: true
+    pairs:
+      application-crd-id: kubeflow-pipelines
