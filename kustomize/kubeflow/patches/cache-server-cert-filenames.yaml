@@ -1,0 +1,61 @@
+# Tell cache-server the filenames cert-manager actually writes.
+#
+# cache-server defaults to the names KFP's own deployer used
+# (backend/src/cache/main.go):
+#
+#     TLSDir             = "/etc/webhook/certs"
+#     TLSCertFileDefault = "cert.pem"
+#     TLSKeyFileDefault  = "key.pem"
+#
+# because its script created the Secret with those exact keys:
+#
+#     kubectl create secret generic ${secret} \
+#         --from-file=key.pem=${tmpdir}/server-key.pem \
+#         --from-file=cert.pem=${tmpdir}/server-cert.pem
+#
+# cert-manager writes a kubernetes.io/tls Secret instead, whose keys are
+# `tls.crt`, `tls.key` and `ca.crt`. The Secret mounts fine - the volume is
+# there and the mount succeeds - but the filenames inside it are different, so
+# the server exits on:
+#
+#     open /etc/webhook/certs/cert.pem: no such file or directory
+#
+# which reads like a missing Secret and is not one.
+#
+# ── Why flags rather than remapping the volume ──────────────────────────────
+#
+# A `secret` volume could project tls.crt to the path cert.pem with `items`,
+# and that would also work. These flags are better because they are the
+# upstream-sanctioned route - main.go names this exact scenario:
+#
+#     // Eg: If you have created the certificate using cert-manager then
+#     // specify tls_cert_filename=tls.crt and tls_key_filename=tls.key
+#     flag.StringVar(&certFile, "tls_cert_filename", TLSCertFileDefault, ...)
+#     flag.StringVar(&keyFile,  "tls_key_filename",  TLSKeyFileDefault, ...)
+#
+# so the configuration says what it means, instead of disguising one filename
+# as another in a volume definition a reader has to decode.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache-server
+  namespace: kubeflow
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          # A strategic-merge patch REPLACES a list of scalars rather than
+          # merging it, so every existing arg is repeated here. Omitting one
+          # would silently drop a database setting.
+          args:
+            - --db_driver=$(DBCONFIG_DRIVER)
+            - --db_host=$(DBCONFIG_HOST_NAME)
+            - --db_port=$(DBCONFIG_PORT)
+            - --db_name=$(DBCONFIG_DB_NAME)
+            - --db_user=$(DBCONFIG_USER)
+            - --db_password=$(DBCONFIG_PASSWORD)
+            - --namespace_to_watch=$(NAMESPACE_TO_WATCH)
+            - --listen_port=$(WEBHOOK_PORT)
+            - --tls_cert_filename=tls.crt
+            - --tls_key_filename=tls.key

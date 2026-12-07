@@ -476,6 +476,14 @@ KUBEFLOW_RENDER_PROPERTIES = [
      "the namespace would be open"),
     ("cache-deployer removed", lambda t: "cache-deployer-deployment" not in t,
      "its self-approved kubelet-serving CSR is never signed on EKS, so it exits 1 and restarts forever"),
+    ("cache-server reads cert-manager's filenames",
+     lambda t: "--tls_cert_filename=tls.crt" in t and "--tls_key_filename=tls.key" in t,
+     "it would look for cert.pem, which cert-manager never writes, and exit on "
+     "`open /etc/webhook/certs/cert.pem: no such file or directory`"),
+    ("cache-server kept its database args",
+     lambda t: all(f"--db_{k}=" in t for k in ("driver", "host", "port", "name", "user", "password")),
+     "the args list is REPLACED by a strategic-merge patch, so a trimmed copy "
+     "silently drops a database setting"),
     ("cache webhook cert issued by cert-manager",
      lambda t: "cert-manager.io/inject-ca-from" in t and "secretName: webhook-server-tls" in t,
      "cache-server would sit in MountVolume.SetUp failed for secret webhook-server-tls"),

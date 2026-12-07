@@ -86,6 +86,10 @@ patches:
   # and restarts forever.
   - path: patches/remove-cache-deployer.yaml
 
+  # cert-manager writes tls.crt/tls.key; cache-server defaults to
+  # cert.pem/key.pem. Upstream exposes flags for exactly this case.
+  - path: patches/cache-server-cert-filenames.yaml
+
 configMapGenerator:
   # defaultPipelineRoot is where v2 pipelines write artifacts. Without it KFP
   # falls back to minio://mlpipeline/v2/artifacts - which, with SeaweedFS
