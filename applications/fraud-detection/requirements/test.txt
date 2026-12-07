@@ -26,7 +26,10 @@
 -r common.txt
 
 # the pipeline image
-scikit-learn==1.9.1
+# Must match requirements/pipeline.txt: these tests fit and pickle the
+# model the serving runtime loads, so testing on a different version
+# would validate an artifact the cluster never sees.
+scikit-learn==1.5.2
 mlflow==3.18.0
 boto3==1.44.2
 

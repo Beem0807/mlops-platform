@@ -55,8 +55,13 @@ class PayloadError(Exception):
     """The logs could not be turned into a feature frame."""
 
 
-def _decode_one(encoded: str) -> list[list[float]]:
-    """Base64 -> JSON -> list of instance rows.
+def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
+    """Base64 -> JSON -> list of instance rows, in `features` order.
+
+    `features` is required rather than optional because a named payload has to
+    be mapped by name. Returning values in whatever order the JSON happened to
+    use, and letting the caller label them positionally, mis-assigns every
+    column without raising - see the dict branch below.
 
     Returns [] rather than raising for a single unusable record. One malformed
     payload out of thousands must not take down a drift run; the count of
@@ -80,14 +85,28 @@ def _decode_one(encoded: str) -> list[list[float]]:
     if isinstance(instances, list) and instances:
         if all(isinstance(row, list) for row in instances):
             return instances
-        # A list of dicts is also valid v1 input; normalise by value order only
-        # if every row has identical keys, otherwise the column order is
-        # ambiguous and guessing it would silently mis-assign features.
+        # A list of dicts is the shape the served model actually requires: its
+        # ColumnTransformer selects columns BY NAME, so KServe must hand it a
+        # DataFrame, which `get_predict_input` only builds for dict instances.
+        #
+        # Map each row by name into `features` order. The previous version
+        # sorted the keys instead - for V1..V28 plus Amount that is
+        # alphabetical, so `Amount, V1, V10, V11, ...`, and the caller then
+        # labelled those values `V1, V2, V3, ...`. Every column got the wrong
+        # name, the width check passed because 29 is 29 either way, and drift
+        # compared V1 against Amount with nothing raising.
+        #
+        # Extra keys are ignored, matching the model's remainder="drop". A row
+        # MISSING a feature is unusable and skipped, because the alternative -
+        # substituting a zero or a NaN - would move the distribution being
+        # measured for drift.
         if all(isinstance(row, dict) for row in instances):
-            keys = {tuple(sorted(row)) for row in instances}
-            if len(keys) == 1:
-                order = sorted(instances[0])
-                return [[row[k] for k in order] for row in instances]
+            rows: list[list[float]] = []
+            for row in instances:
+                if not set(features).issubset(row):
+                    return []
+                rows.append([row[name] for name in features])
+            return rows
         return []
 
     # v2 / Open Inference Protocol, in case the runtime is switched later.
@@ -141,7 +160,7 @@ def load_logs(paths: list[str | Path], features: list[str]) -> pd.DataFrame:
     rows: list[list[float]] = []
     skipped = 0
     for encoded in requests["bytes"].astype(str):
-        decoded = _decode_one(encoded)
+        decoded = _decode_one(encoded, features)
         if not decoded:
             skipped += 1
             continue

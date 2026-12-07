@@ -106,7 +106,27 @@ def post_predictions(frame: pd.DataFrame, url: str, batch: int, timeout: int) ->
     except ImportError:
         sys.exit("--predict-url needs requests: pip install requests")
 
-    rows = frame[FEATURES].to_numpy().tolist()
+    # NAMED instances, not positional lists.
+    #
+    # KServe's get_predict_input branches on the shape: a list of dicts becomes
+    # a pandas DataFrame, anything else becomes a bare numpy array. The served
+    # model's ColumnTransformer selects columns by name, so a numpy array fails
+    # outright with
+    #
+    #   ValueError: Specifying the columns using strings is only supported
+    #               for dataframes
+    #
+    # which this script previously triggered on every request. Named instances
+    # are also what make the column contract real: a reordered or augmented
+    # request is reindexed by name instead of being read positionally.
+    #
+    # float() rather than relying on pandas: a numpy float64 is not JSON
+    # serialisable, and the failure would surface as a TypeError from the
+    # request rather than anything about the payload.
+    rows = [
+        {name: float(value) for name, value in record.items()}
+        for record in frame[FEATURES].to_dict(orient="records")
+    ]
     sent = 0
     failed = 0
     for start in range(0, len(rows), batch):

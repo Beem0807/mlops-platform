@@ -47,13 +47,52 @@ class TestDecodeV1:
         assert len(load_logs([path], list(FEATURES))) == 5
 
     def test_dict_instances_with_inconsistent_keys_are_skipped(self, kserve_log_parquet):
-        # Column order would be ambiguous, and guessing it would silently
-        # mis-assign features.
+        # A row missing a feature cannot be mapped. Substituting a zero or a
+        # NaN would move the distribution being measured for drift.
         rows = [dict(zip(FEATURES, r)) for r in instances(3)]
         del rows[1][FEATURES[0]]
         path = kserve_log_parquet([{"instances": rows}])
         with pytest.raises(PayloadError):
             load_logs([path], list(FEATURES))
+
+    def test_dict_instances_land_under_the_right_names(self, kserve_log_parquet):
+        """The assertion the count-only tests were missing.
+
+        Named rows used to be flattened by `sorted(keys)` and then labelled
+        positionally by the caller. For V1..V28 plus Amount that is
+        alphabetical - Amount, V1, V10, V11, ... - so every column got the
+        wrong name while the width check still passed, and drift compared V1
+        against Amount with nothing raising.
+        """
+        marker = 987.5
+        rows = [dict(zip(FEATURES, row)) for row in instances(3)]
+        for row in rows:
+            row["Amount"] = marker
+        path = kserve_log_parquet([{"instances": rows}])
+        frame = load_logs([path], list(FEATURES))
+        assert frame["Amount"].tolist() == [marker] * 3
+        assert (frame["V1"] != marker).all()
+
+    def test_json_key_order_does_not_change_the_mapping(self, kserve_log_parquet):
+        """JSON objects have no guaranteed order, so the mapping must not care."""
+        rows = [dict(zip(FEATURES, row)) for row in instances(3)]
+        for row in rows:
+            row["Amount"] = 111.5
+        reversed_rows = [dict(reversed(list(row.items()))) for row in rows]
+        a = load_logs([kserve_log_parquet([{"instances": rows}])], list(FEATURES))
+        b = load_logs([kserve_log_parquet([{"instances": reversed_rows}])], list(FEATURES))
+        assert a.equals(b)
+
+    def test_extra_keys_are_ignored(self, kserve_log_parquet):
+        """Matches the model's remainder="drop": unknown fields are dropped."""
+        rows = [dict(zip(FEATURES, row)) for row in instances(2)]
+        for row in rows:
+            row["request_id"] = "abc"
+            row["Time"] = 140000.0
+        path = kserve_log_parquet([{"instances": rows}])
+        frame = load_logs([path], list(FEATURES))
+        assert list(frame.columns) == list(FEATURES)
+        assert len(frame) == 2
 
 
 class TestDecodeV2:

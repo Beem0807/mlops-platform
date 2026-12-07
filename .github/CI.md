@@ -25,7 +25,7 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 17 repo invariants (below) |
+| `scripts/verify.py` | 18 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
 Installs `kustomize` so the overlay render check uses it; without it the check falls back to `kubectl kustomize` rather than skipping. Preferring the standalone binary and skipping otherwise is how this check came to skip in CI while the overlay was emitting a Deployment the API server rejected.
@@ -65,6 +65,7 @@ Every check guards a **silent** failure — one that would not announce itself a
 | workflows parse | a YAML slip in `.github/workflows/` disables the workflow silently; GitHub does not report a file it cannot read |
 | README sync waves match the manifests | a wave edited in one place and not the other, so the documented ordering is not the deployed ordering |
 | the kubeflow overlay renders correctly | a kustomize patch whose target matches nothing is **silently ignored** - `kustomize build` succeeding proves only that the patched objects still exist, never that the result is still correct. Rendered against the **ArgoCD-equivalent** overlay (the inline `source.kustomize.patches` from the ApplicationSet appended), because the IRSA annotations live there and a bare `kustomize build` shows none of them |
+| training scikit-learn matches the serving runtime | the model is pickled by one scikit-learn and unpickled by another, across versions, which does not fail - it warns per estimator and may return different numbers. A silent divergence between the metrics promoted and the predictions served is the one failure this platform cannot afford |
 | no literal credentials in the rendered overlay | the KFP base ships `accesskey: minio` / `secretkey: minio123`; a Secret holding a literal, rather than a reference, is the finding |
 | no env var with both `value` and `valueFrom` | a strategic-merge patch MERGES a list entry rather than replacing it, so overriding a `valueFrom` var with a `value` produces an entry carrying both - which kustomize renders happily and the API server rejects outright |
 

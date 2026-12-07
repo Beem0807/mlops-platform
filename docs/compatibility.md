@@ -146,6 +146,39 @@ first-boot-versus-existing-volume case; worth doing, not done here. The
 `no literal credentials` check in `scripts/verify.py` skips empty values for
 exactly this reason, so this will not start failing CI on its own.
 
+### 3b. The scikit-learn version is set by the serving runtime, not by us
+
+The training image pickles the model; `kserve/sklearnserver` unpickles it. Those
+are two different scikit-learn installations, and scikit-learn does not support
+unpickling estimators across versions.
+
+| | scikit-learn |
+|---|---|
+| `kserve/sklearnserver:v0.21.0` (`python/sklearnserver/uv.lock`) | **1.5.2** |
+| `requirements/pipeline.txt`, `requirements/test.txt` | **1.5.2**, to match |
+
+The mismatch was found at 1.9.1 against 1.5.2 and **it does not fail** —
+measured, not assumed: the `Pipeline` loads, `.predict()` returns, and the only
+output is one `InconsistentVersionWarning` per nested estimator (26 for this
+model) carrying scikit-learn's own wording, *"This might lead to breaking code
+or invalid results."*
+
+That is the worst available failure mode here. This platform's claim is that the
+object served is exactly the object that was scored; a silent numerical
+divergence between the metrics a human promoted and the predictions production
+returns breaks that claim while breaking nothing visible. The warnings land in a
+pod log nobody reads.
+
+So the pin follows the runtime, and `scripts/verify.py` asserts they stay
+matched — in both directions, so bumping the chart without re-deriving the
+version fails too. **To bump scikit-learn, bump the runtime first** and
+re-derive from `python/sklearnserver/uv.lock` at the new chart tag.
+
+The full test suite was re-run on 1.5.2: 350 passed, 5 skipped, unchanged.
+`evidently` needs only `scikit-learn>=1.1.1`, so the monitoring image is free to
+follow if uniformity is ever wanted; it is left at 1.9.1 because no artifact
+crosses from it into serving, and changing it could move drift statistics.
+
 ### 4. KFP hardcodes the `kubeflow` namespace, with a known gotcha
 
 The overlay sets `namespace: kubeflow` and carries this warning:

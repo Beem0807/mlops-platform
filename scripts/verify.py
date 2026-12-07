@@ -259,6 +259,53 @@ def check_downstream_templates_escaped() -> None:
     )
 
 
+def check_sklearn_matches_serving_runtime() -> None:
+    """The model is pickled by one scikit-learn and unpickled by another.
+
+    KServe's sklearn runtime image carries its own scikit-learn, and
+    scikit-learn does not support unpickling estimators across versions. The
+    mismatch does NOT fail: measured, a 1.9.1 Pipeline loads under 1.5.2 and
+    predicts, emitting one InconsistentVersionWarning per nested estimator and
+    carrying scikit-learn's caveat that results may be invalid.
+
+    So the failure mode is a silent numerical divergence between the metrics
+    promoted and the predictions served - which is precisely the claim this
+    platform makes about itself. Nothing in the cluster reports it; the
+    warnings go to a pod log nobody reads.
+
+    The runtime's version cannot be read offline, so it is recorded here and
+    re-derived on a chart bump from
+    python/sklearnserver/uv.lock in the kserve repo at the chart's tag.
+    """
+    # kserve/sklearnserver:v0.21.0 -> scikit-learn 1.5.2
+    runtime_chart = "v0.21.0"
+    runtime_sklearn = "1.5.2"
+
+    appset = ROOT / "gitops" / "kserve" / "kserve-serving-runtimes.yaml"
+    chart_version = yaml_load(appset)["spec"]["template"]["spec"]["source"]["targetRevision"]
+
+    problems = []
+    if chart_version != runtime_chart:
+        problems.append(
+            f"runtime chart is {chart_version}, but the recorded sklearn version "
+            f"({runtime_sklearn}) was derived from {runtime_chart} - re-derive it"
+        )
+    for name in ("pipeline.txt", "test.txt"):
+        path = ROOT / "applications" / "fraud-detection" / "requirements" / name
+        found = re.search(r"^scikit-learn==(\S+)", path.read_text(), re.M)
+        if not found:
+            problems.append(f"{name} does not pin scikit-learn")
+        elif found.group(1) != runtime_sklearn:
+            problems.append(
+                f"{name} pins {found.group(1)}, serving runtime has {runtime_sklearn}"
+            )
+    record(
+        FAIL if problems else PASS,
+        "training sklearn matches the serving runtime",
+        "; ".join(problems),
+    )
+
+
 def check_pins_not_gitignored() -> None:
     """build-images.yml commits these with `git add -A`.
 
@@ -632,6 +679,7 @@ CHECKS = [
     check_template_values,
     check_go_template_enabled,
     check_downstream_templates_escaped,
+    check_sklearn_matches_serving_runtime,
     check_pins_not_gitignored,
     check_pipeline_modules_exist,
     check_dockerfile_copies_exist,

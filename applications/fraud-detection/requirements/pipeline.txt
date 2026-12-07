@@ -2,7 +2,28 @@
 # Runs the validate, preprocess, train and evaluate steps of the KFP pipeline.
 -r common.txt
 
-scikit-learn==1.9.1
+# Pinned to match the SERVING runtime, not to the newest release.
+#
+# KServe's sklearn runtime is what unpickles this model. Its lockfile
+# (python/sklearnserver/uv.lock at the kserve-runtime-configs chart version in
+# gitops/kserve/kserve-serving-runtimes.yaml) resolves scikit-learn to:
+#
+#     kserve/sklearnserver:v0.21.0  ->  scikit-learn 1.5.2
+#
+# scikit-learn does not support unpickling an estimator across versions. A
+# model trained on 1.9.1 and loaded here does NOT fail - measured, it loads and
+# predicts - it emits one InconsistentVersionWarning per nested estimator
+# (26 for this Pipeline) and carries scikit-learn's own caveat: "This might
+# lead to breaking code or invalid results."
+#
+# That is the worst kind of defect for this platform. The claim is that the
+# object served is exactly the object that was scored, and a silent numerical
+# divergence between evaluation and serving breaks it without breaking
+# anything visible. Matching the versions is the fix; scripts/verify.py
+# asserts the two stay matched.
+#
+# Bumping this means bumping the runtime first. See docs/compatibility.md.
+scikit-learn==1.5.2
 
 # Tracking server client and model registry. The full package, not
 # mlflow-skinny: the training step calls mlflow.sklearn.log_model, which skinny
