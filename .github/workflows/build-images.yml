@@ -149,13 +149,51 @@ jobs:
       # Checked up front so the failure explains itself.
       - name: Check the ECR repositories exist
         run: |
-          set -euo pipefail
+          set -uo pipefail
+
+          # Context first, so a failure below is attributable without a re-run.
+          # The region matters: describe-repositories is regional, and repos
+          # created in one region are invisible from another.
+          echo "region:  ${AWS_REGION:-${AWS_DEFAULT_REGION:-<unset>}}"
+          aws sts get-caller-identity --output text --query 'Arn' \
+            | sed 's/^/identity: /' || echo "identity: <could not resolve>"
+          echo ""
+
           missing=()
+          other_error=""
           for image in pipeline ingestion monitoring; do
             repo="fraud-detection-${image}"
-            aws ecr describe-repositories --repository-names "$repo" >/dev/null 2>&1 \
-              || missing+=("$repo")
+            # stderr is CAPTURED, not discarded. An earlier version sent it to
+            # /dev/null, which made an AccessDenied, a wrong region and a
+            # genuinely absent repository produce the same message - in a step
+            # that exists precisely to tell those apart.
+            if err="$(aws ecr describe-repositories --repository-names "$repo" 2>&1 >/dev/null)"; then
+              echo "  found    $repo"
+            elif grep -q "RepositoryNotFoundException" <<<"$err"; then
+              echo "  MISSING  $repo"
+              missing+=("$repo")
+            else
+              echo "  ERROR    $repo"
+              echo "$err" | sed 's/^/           /'
+              other_error="$err"
+            fi
           done
+
+          if [[ -n "$other_error" ]]; then
+            echo "::error::ECR could not be queried - this is NOT a missing repository"
+            echo ""
+            echo "The AWS error is printed above. The usual causes:"
+            echo ""
+            echo "  AccessDenied            the assumed role lacks ecr:DescribeRepositories."
+            echo "                          Granted in terraform/arc-runner-irsa.tf on"
+            echo "                          repository/* - check vars.AWS_ROLE_ARN points at"
+            echo "                          that role and not another one."
+            echo "  wrong region            the repositories are regional. This job used the"
+            echo "                          region printed above, from vars.AWS_REGION or the"
+            echo "                          ap-south-1 default."
+            echo "  ExpiredToken / no creds the 'Assume the CI role' step did not take effect."
+            exit 1
+          fi
 
           if [[ ${#missing[@]} -gt 0 ]]; then
             echo "::error::ECR repositories do not exist: ${missing[*]}"
