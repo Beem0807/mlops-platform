@@ -111,6 +111,46 @@ rather than its name.
 
 ---
 
+## Reaching the UIs
+
+Needed from step 4 onward — to watch a run, and to read off the model version
+step 5 promotes. Both services are **ClusterIP with no ingress**, so access is
+by port-forward:
+
+```bash
+# Kubeflow Pipelines - runs, step graphs, step logs
+kubectl -n kubeflow port-forward svc/ml-pipeline-ui 3000:80
+#   -> http://localhost:3000
+
+# MLflow - params, metrics, lineage tags, the model registry
+kubectl -n mlops-system port-forward svc/mlflow 5000:5000
+#   -> http://localhost:5000
+```
+
+Run each in its own terminal, or background them and `kill %1 %2` when done.
+
+**There is no ingress on purpose.** Standalone Kubeflow Pipelines ships with no
+authentication whatsoever - its API will create and run pipelines for any
+caller that can reach it - so network position is the only access control there
+is. `kustomize/kubeflow/networkpolicy.yaml` is the fence; publishing the UI
+through the ALB would put an unauthenticated pipeline-execution API on the
+internet. If it ever needs a URL, the shape is an **internal**-scheme ALB
+restricted by security group, not a public one. See
+[demo-tradeoffs.md](demo-tradeoffs.md).
+
+A third port-forward is worth knowing about, though nothing below needs it -
+the **API** rather than the UI, which is what `submit-run.py` talks to when you
+want to reach parameters `train.yml` does not pass:
+
+```bash
+kubectl -n kubeflow port-forward svc/ml-pipeline 8888:8888
+```
+
+[running-the-pipeline.md](running-the-pipeline.md) covers that path, and what
+each submission route does and does not record.
+
+---
+
 ## 4. Run the pipeline
 
 ```bash
@@ -122,10 +162,16 @@ gh run watch
 pipeline image is digest-pinned, so a missing deployment reads as a missing
 deployment rather than a connection timeout.
 
-Watch the run in the KFP UI, or:
+Watch the run in the KFP UI - see [Reaching the UIs](#reaching-the-uis) for the
+port-forward - or from the command line:
 
 ```bash
 kubectl get workflows -n kubeflow
+
+# every step with its phase and failure message, which is what the UI graph shows
+WF=$(kubectl get workflows -n kubeflow -o name | tail -1)
+kubectl get -n kubeflow "$WF" \
+  -o jsonpath='{range .status.nodes[*]}{.displayName}{"  "}{.phase}{"  "}{.message}{"\n"}{end}'
 ```
 
 It ends with a registered model version in MLflow and reference data at
@@ -140,6 +186,21 @@ fresh install. Both depend on artifacts only a completed run produces, so
 without the gate they would sit permanently Degraded — the storage-initializer
 cannot fetch a model that was never trained, and the exporter sits in
 `ImagePullBackOff`.
+
+The version number comes from MLflow's model registry - open it with the
+port-forward in [Reaching the UIs](#reaching-the-uis), or:
+
+```bash
+kubectl -n mlops-system port-forward svc/mlflow 5000:5000 &
+curl -s "http://localhost:5000/api/2.0/mlflow/registered-models/get?name=fraud-detection" \
+  | python3 -m json.tool | grep -E '"version"|"source"'
+```
+
+S3 is the other authority, and the one the gate below checks:
+
+```bash
+aws s3 ls s3://nabeem-fraud-detection-artifacts/models/fraud-detection/
+```
 
 Point both at the version the run registered — they must move together, or
 drift is measured against the wrong baseline and fails silently:

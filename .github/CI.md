@@ -25,7 +25,7 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 20 repo invariants (below) |
+| `scripts/verify.py` | 21 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
 Installs `kustomize` so the overlay render check uses it; without it the check falls back to `kubectl kustomize` rather than skipping. Preferring the standalone binary and skipping otherwise is how this check came to skip in CI while the overlay was emitting a Deployment the API server rejected.
@@ -57,6 +57,7 @@ Every check guards a **silent** failure — one that would not announce itself a
 | `goTemplate: true` wherever `.values` is used | `{{ .values.modelUri }}` rendering as literal text — the manifest still applies, just the wrong thing |
 | every `{{ .values.X }}` defined, none unused | a missing key fails the sync loudly, but an unused one silently misleads a reader about which identity mechanism is in play |
 | the pipeline compiles, and refuses without `GIT_SHA` | the cheapest of four provenance gates; if it stops refusing, a run four steps deep becomes the first thing to notice |
+| every flag the DAG passes is accepted by its step | the compiler does not check argv against argparse. `--mlflow-tracking-uri` was added to two call sites while only one module implemented it, and it surfaced five steps into a cluster run as `unrecognized arguments` - after fetching, validating and preprocessing 144 MB |
 | pipeline modules and Dockerfile `COPY` sources exist | a rename failing at pod start or image build rather than at review |
 | markdown links resolve, README test counts match | a repo read before it is run, where a dangling link is the first thing a reader finds |
 | no mutable image tags | a tag can be moved to different bytes; a digest cannot |

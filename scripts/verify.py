@@ -403,6 +403,56 @@ def check_ecr_names_agree() -> None:
     )
 
 
+def check_pipeline_flags_accepted() -> None:
+    """Every flag the DAG passes must be one the step's parser accepts.
+
+    The compiler does not check this. `pipelines/fraud_detection.py` builds an
+    argv list for each container step, and nothing compares it against the
+    argparse definition in the module that step runs. The mismatch surfaces
+    five steps into a cluster run:
+
+        train.py: error: unrecognized arguments: --mlflow-tracking-uri
+                  http://mlflow.mlops-system.svc.cluster.local:5000
+        Component failed to execute successfully: exit status 2
+
+    which is how `--mlflow-tracking-uri` got added to two call sites while only
+    one of the two modules implemented it. By then the run has fetched a 144 MB
+    dataset, validated it and preprocessed it.
+    """
+    import re as _re
+
+    src = ROOT / "applications" / "fraud-detection" / "src"
+    spec = (ROOT / "pipelines" / "fraud_detection.py").read_text()
+
+    # Bounded by the NEXT command=, so one step's flags cannot be attributed to
+    # another - an unbounded match collapses all six into the first.
+    hits = list(_re.finditer(r'command=\["python", "-m", "([\w.]+)"\]', spec))
+    problems = []
+    for i, hit in enumerate(hits):
+        module = hit.group(1)
+        end = hits[i + 1].start() if i + 1 < len(hits) else len(spec)
+        passed = set(_re.findall(r'"(--[a-z0-9-]+)"', spec[hit.end():end]))
+
+        path = src / (module.replace(".", "/") + ".py")
+        if not path.exists():
+            problems.append(f"{module} has no module at {path.relative_to(ROOT)}")
+            continue
+        accepted = set(
+            _re.findall(r'add_argument\(\s*"(--[a-z0-9-]+)"', path.read_text())
+        )
+        for flag in sorted(passed - accepted):
+            problems.append(f"{module} does not accept {flag}")
+
+    if not hits:
+        record(FAIL, "pipeline flags are accepted", "found no container steps to check")
+        return
+    record(
+        FAIL if problems else PASS,
+        f"pipeline flags are accepted ({len(hits)} steps)",
+        "; ".join(problems[:3]) + (f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""),
+    )
+
+
 def check_pins_not_gitignored() -> None:
     """build-images.yml commits these with `git add -A`.
 
@@ -794,6 +844,7 @@ CHECKS = [
     check_sklearn_matches_serving_runtime,
     check_pins_not_gitignored,
     check_pipeline_modules_exist,
+    check_pipeline_flags_accepted,
     check_dockerfile_copies_exist,
     check_markdown_links,
     check_readme_test_counts,

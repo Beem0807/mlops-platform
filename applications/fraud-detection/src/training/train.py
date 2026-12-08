@@ -211,6 +211,17 @@ def main() -> int:
         help="Write the lineage record here as well, for the next pipeline step.",
     )
     parser.add_argument(
+        "--mlflow-tracking-uri",
+        default=os.getenv("MLFLOW_TRACKING_URI"),
+        help=(
+            "Tracking server to log to. The pipeline passes this explicitly - "
+            "see pipelines/fraud_detection.py - because the URI is part of a "
+            "run's provenance and should be visible in the step's argv rather "
+            "than inherited from whatever the pod environment happens to hold. "
+            "Falls back to MLFLOW_TRACKING_URI so a local run needs no flag."
+        ),
+    )
+    parser.add_argument(
         "--no-mlflow",
         action="store_true",
         help="Train and write artifacts without logging. For local runs only.",
@@ -397,6 +408,12 @@ def main() -> int:
 
     import mlflow
     import mlflow.sklearn
+
+    # Set before set_experiment: that call already talks to the server, so an
+    # unset URI sends it to the default ./mlruns and the run is logged nowhere
+    # anyone can see - a success with no trace of itself.
+    if args.mlflow_tracking_uri:
+        mlflow.set_tracking_uri(args.mlflow_tracking_uri)
 
     mlflow.set_experiment(args.experiment)
     with mlflow.start_run() as run:
