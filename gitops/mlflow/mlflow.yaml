@@ -176,6 +176,68 @@ spec:
             extraArgs:
               workers: "1"
 
+              # ── Host header allow-list ──────────────────────────────────
+              #
+              # MLflow 3.x refuses any request whose Host header it does not
+              # recognise, to block DNS rebinding:
+              #
+              #   403 'Invalid Host header - possible DNS rebinding attack
+              #        detected'
+              #
+              # The default is "localhost (all ports), private IPs (10.*,
+              # 192.168.*, 172.16-31.*)" - IP literals and localhost only, NO
+              # DNS names. Every in-cluster client reaches this server by
+              # service DNS:
+              #
+              #   mlflow.mlops-system.svc.cluster.local:5000
+              #
+              # which is neither, so the pipeline's train and publish steps
+              # were rejected after training had already finished - the model
+              # was fitted, the metrics were printed, and the run died logging
+              # them.
+              #
+              # The startup log says this plainly and is easy to read past,
+              # because it names no consequence:
+              #
+              #   [MLflow] Security middleware enabled with default settings
+              #   (localhost-only).
+              #
+              # Enumerated rather than wildcarded. `mlflow.mlops-system*`
+              # would cover all of these in one entry and would also match
+              # mlflow.mlops-system.attacker.example, which is the shape of
+              # host the check exists to reject. The list is config, so being
+              # long is cheaper than being clever.
+              #
+              # localhost is kept for `kubectl port-forward svc/mlflow 5000:5000`
+              # - supplying this flag REPLACES the default, so omitting it
+              # would break the UI.
+              #
+              # The `>-` fold joins these lines with SPACES, so the rendered
+              # value is "a, b, c" rather than "a,b,c". That is safe because
+              # MLflow strips each entry -
+              #
+              #   mlflow/server/security_utils.py:
+              #     [host.strip() for host in allowed_hosts_env.split(",")]
+              #
+              # and the CLI flag reaches that same function via
+              # MLFLOW_SERVER_ALLOWED_HOSTS (mlflow/cli/__init__.py). Verified
+              # against 3.18.0, which the image is pinned to. A one-line value
+              # would not depend on it, but would exceed the line length the
+              # rest of this file keeps to.
+              allowedHosts: >-
+                mlflow.mlops-system.svc.cluster.local,
+                mlflow.mlops-system.svc.cluster.local:5000,
+                mlflow.mlops-system.svc,
+                mlflow.mlops-system.svc:5000,
+                mlflow.mlops-system,
+                mlflow.mlops-system:5000,
+                mlflow,
+                mlflow:5000,
+                localhost,
+                localhost:5000,
+                127.0.0.1,
+                127.0.0.1:5000
+
             # ── Observability ───────────────────────────────────────────────
             # Scraped by the EKS platform's existing Prometheus - no monitoring
             # stack is deployed here. The chart places the ServiceMonitor in the
