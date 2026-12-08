@@ -1,0 +1,64 @@
+name: AWS CLI
+description: >
+  Install the AWS CLI v2 on a self-hosted runner. Factored out because two
+  workflows need it and the runner image does not have it.
+
+# ── Why this is not a one-liner ─────────────────────────────────────────────
+#
+# `ghcr.io/actions/actions-runner` is the minimal image: it ships the runner
+# and little else. GitHub-hosted ubuntu-latest preinstalls the AWS CLI, so a
+# workflow written against a hosted runner fails here with
+#
+#     aws: command not found
+#
+# reported against whichever step calls it first, which reads like a broken
+# step rather than a missing tool.
+#
+# Two constraints shape the install:
+#
+#   * no sudo, so the documented `sudo ./aws/install` into /usr/local fails.
+#     --install-dir and --bin-dir put it under $HOME instead.
+#   * unzip is not guaranteed either. python3 is - the pipeline steps run on
+#     it - and its zipfile module does not preserve the executable bit, hence
+#     the chmod.
+#
+# --bin-dir holds exactly one binary, so putting it on PATH cannot shadow the
+# interpreter the way adding a whole venv's bin directory did in ci.yml.
+inputs:
+  version:
+    description: AWS CLI v2 version to install
+    required: false
+    default: "2.43.4"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        AWSCLI_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        if command -v aws >/dev/null 2>&1; then
+          echo "already present: $(aws --version)"
+          exit 0
+        fi
+
+        curl -fsSL -o /tmp/awscliv2.zip \
+          "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip"
+
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q /tmp/awscliv2.zip -d /tmp
+        else
+          python3 -m zipfile -e /tmp/awscliv2.zip /tmp/
+          chmod +x /tmp/aws/install /tmp/aws/dist/aws
+        fi
+
+        /tmp/aws/install \
+          --install-dir "$HOME/.awscli" \
+          --bin-dir "$HOME/.local/bin" \
+          --update
+
+        # $GITHUB_PATH applies to LATER steps, so this one calls it directly.
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/aws" --version

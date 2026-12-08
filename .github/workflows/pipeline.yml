@@ -79,7 +79,11 @@ jobs:
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
 
       - name: Install the KFP SDK
-        run: python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
+        # See .github/actions/kfp-client: the runner image has python3 but no
+        # pip and no ensurepip, so a plain `pip install` cannot work here.
+        uses: ./.github/actions/kfp-client
+        with:
+          kfp-version: "2.18.0"
 
       # Compiling is itself the validation a DAG change needs. A broken DAG
       # fails here, in seconds, instead of on the next real training run.

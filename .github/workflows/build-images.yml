@@ -148,50 +148,10 @@ jobs:
       #
       # Checked up front so the failure explains itself.
       - name: Install the AWS CLI
-        # The minimal ARC runner image does not have it.
-        #
-        # `ghcr.io/actions/actions-runner` ships the runner and little else.
-        # GitHub-hosted ubuntu-latest preinstalls the AWS CLI, so a workflow
-        # that works there fails here with:
-        #
-        #     aws: command not found
-        #
-        # reported against whichever step happens to call it first - which
-        # reads like a broken step rather than a missing tool.
-        #
-        # Pinned, not latest: awscli-exe-linux-x86_64.zip without a version is
-        # a moving target, and this repository does not use moving references
-        # for anything else it pulls.
-        #
-        # Installed under $HOME rather than /usr/local because the runner user
-        # has no sudo. --bin-dir holds exactly one binary, so putting it on
-        # PATH cannot shadow the interpreter - unlike adding a whole venv's bin
-        # directory, which is the mistake this repository already made once in
-        # ci.yml.
-        run: |
-          set -euo pipefail
-          version=2.43.4
-          curl -fsSL -o /tmp/awscliv2.zip \
-            "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${version}.zip"
-
-          # unzip is not guaranteed in this image either. python3 is - the
-          # pipeline steps run on it - and its zipfile module does not preserve
-          # the executable bit, hence the chmod.
-          if command -v unzip >/dev/null 2>&1; then
-            unzip -q /tmp/awscliv2.zip -d /tmp
-          else
-            python3 -m zipfile -e /tmp/awscliv2.zip /tmp/
-            chmod +x /tmp/aws/install /tmp/aws/dist/aws
-          fi
-
-          /tmp/aws/install \
-            --install-dir "$HOME/.awscli" \
-            --bin-dir "$HOME/.local/bin" \
-            --update
-
-          # $GITHUB_PATH applies to LATER steps, so this one calls it directly.
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/aws" --version
+        # See .github/actions/aws-cli: the runner image does not have it.
+        uses: ./.github/actions/aws-cli
+        with:
+          version: "2.43.4"
 
       - name: Check the ECR repositories exist
         run: |
@@ -260,6 +220,55 @@ jobs:
       - name: Log in to ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Wait for the BuildKit sidecar
+        # buildx's own failure for an unreachable sidecar is:
+        #
+        #     #1 [internal] waiting for connection
+        #     #1 ERROR: context deadline exceeded
+        #
+        # which says nothing about what it was waiting for, how long, or
+        # whether the thing was starting slowly or not running at all. This
+        # step separates those two cases before buildx gets a chance to blur
+        # them.
+        #
+        # /dev/tcp is a bash builtin - no nc, which the minimal runner image
+        # does not have either.
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 45); do
+            if (exec 3<>/dev/tcp/localhost/1234) 2>/dev/null; then
+              exec 3>&- 2>/dev/null || true
+              echo "BuildKit is accepting connections on localhost:1234 (after ${i}s)"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "::error::BuildKit never accepted a connection on localhost:1234 after 45s"
+          echo ""
+          echo "The sidecar is container 'buildkitd' in THIS runner pod"
+          echo "(moby/buildkit:v0.35.0-rootless, defined in the EKS platform repo at"
+          echo "gitops/ci/actions-runner-controller/arc-runner-scale-set.yaml)."
+          echo ""
+          echo "It is a sidecar, so its readiness does not gate this container -"
+          echo "the job runs whether or not BuildKit ever started, and the only"
+          echo "symptom is this timeout."
+          echo ""
+          echo "The pod is ephemeral and is deleted when the job ends, so its"
+          echo "logs must be captured WHILE a job is running:"
+          echo ""
+          echo "  POD=\$(kubectl get pods -n arc-runners -o name | head -1)"
+          echo "  kubectl logs -n arc-runners \$POD -c buildkitd"
+          echo "  kubectl describe -n arc-runners \$POD | sed -n '/buildkitd/,/^  [a-z]/p'"
+          echo ""
+          echo "Rootless BuildKit in Kubernetes usually fails on one of:"
+          echo "  - a Pod Security Standard rejecting Unconfined seccomp/AppArmor,"
+          echo "    which the rootless worker requires"
+          echo "  - unprivileged user namespaces disabled on the node"
+          echo "  - --oci-worker-no-process-sandbox missing, which it needs when"
+          echo "    procMount is not Unmasked"
+          exit 1
 
       - name: Point buildx at the rootless BuildKit sidecar
         uses: docker/setup-buildx-action@v3
@@ -362,6 +371,20 @@ jobs:
       # Registering here rather than letting pipeline.yml do it: the new digest
       # is already in hand, and the pin commit below is pushed with
       # GITHUB_TOKEN, which starts no workflow.
+      - name: Install the KFP SDK
+        # Needed by the re-register step below. A composite action cannot be
+        # invoked from the middle of a script, so it runs as its own step and
+        # carries the same condition. It installs even when Kubeflow turns out
+        # to be unreachable - a few seconds, against the alternative of
+        # duplicating the pip bootstrap inline.
+        #
+        # See .github/actions/kfp-client for why `pip install` alone fails on
+        # the runner image.
+        if: steps.pipeline.outputs.digest != ''
+        uses: ./.github/actions/kfp-client
+        with:
+          kfp-version: "2.18.0"
+
       - name: Re-register the pipeline on the new image
         if: steps.pipeline.outputs.digest != ''
         # Registration is a convenience; pinning the digest is not. Without
@@ -379,7 +402,6 @@ jobs:
             echo "it later by dispatching pipeline.yml."
             exit 0
           fi
-          python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
           MD5="$(python3 scripts/submit-run.py --print-dataset-md5)"
           DEFAULT_DATASET_MD5="$MD5" GIT_SHA="$GITHUB_SHA" \
           PIPELINE_IMAGE="$IMAGE" PIPELINE_OUT=/tmp/fraud_detection.yaml \
@@ -393,7 +415,16 @@ jobs:
       - name: Commit the pins
         run: |
           set -euo pipefail
-          if git diff --quiet; then
+          # `git status --porcelain`, NOT `git diff --quiet`.
+          #
+          # git diff only reports changes to TRACKED files. pipelines/image.txt
+          # does not exist in the repository until the first build creates it,
+          # so on that first run the pinner writes a new untracked file, git
+          # diff reports nothing, and this step would print "already current"
+          # and exit 0 without ever committing a pin - leaving train.yml to
+          # refuse every submission for want of a digest that was computed and
+          # thrown away.
+          if [ -z "$(git status --porcelain)" ]; then
             echo "no manifest changes - digests already current"
             exit 0
           fi

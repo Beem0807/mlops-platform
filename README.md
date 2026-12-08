@@ -127,7 +127,7 @@ sequenceDiagram
   CI->>K: register a pipeline version (so the UI can run it in one click)
   CI->>K: submit run, dataset identified by md5
   K->>K: fetch by hash, validate, preprocess, train
-  K->>M: log params, metrics, lineage tags; register a version
+  K->>M: log params, metrics, lineage tags, and register a version
   K->>S3: publish models/<model>/<version>/ (servable, immutable)
   K->>S3: publish reference/<model>/<version>/ (drift baseline)
   Note over M,KS: Promotion is a reviewed commit, not an automatic step
@@ -236,7 +236,7 @@ tests/                          pytest suite - 346 tests, no network, no AWS
   test_drift.py                 drift detection (17)
   test_fetch.py                 fetch by content hash, via moto (16)
   test_training.py              the generalisation gap is measured (28)
-  test_pin_images.py            digest pinning + image-input drift (23)
+  test_pin_images.py            digest pinning + image-input drift (24)
   test_submit_run.py            commit resolution at the repo boundary (15)
   test_image_source_sha.py      image provenance read from the image (25)
   test_workflows.py             triggers, identity vs inputs, gates (53)

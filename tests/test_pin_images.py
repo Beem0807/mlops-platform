@@ -94,7 +94,26 @@ class TestPinning:
         # KFP spec - so the pin is recorded in a file to keep it reviewable.
         module, root = pinner
         module.pin("pipeline", ref("pipeline"))
-        assert (root / "pipelines/image.txt").read_text().strip() == ref("pipeline")
+        assert (root / "pipelines/image.txt").read_text().strip() == (
+            f"fraud-detection-pipeline@{DIGEST}"
+        )
+
+    def test_pipeline_pin_records_no_account_id(self, pinner):
+        """The registry host carries the AWS account ID and the region.
+
+        Four files in gitops/crossplane/ state that neither is hardcoded in
+        this repository. The manifests honour that - they store only the digest
+        and leave the host as a Go template over the cluster Secret - and this
+        file used to be the one exception, recording a full reference.
+        """
+        module, root = pinner
+        module.pin("pipeline", ref("pipeline"))
+        written = (root / "pipelines/image.txt").read_text()
+        assert "dkr.ecr" not in written
+        assert "000000000000" not in written
+        # but it still names which artifact is pinned, and the digest
+        assert "fraud-detection-pipeline" in written
+        assert DIGEST in written
 
     def test_only_the_named_image_is_touched(self, pinner):
         module, root = pinner
@@ -134,12 +153,13 @@ class TestReadBack:
         module.pin("ingestion", ref("ingestion"))
         assert module.current("ingestion") == f"@{DIGEST}"
 
-    def test_current_returns_a_full_reference_for_the_pipeline(self, pinner):
-        # The pipeline image IS read as a full reference - train.yml compiles
-        # it into the spec - so it is stored whole in pipelines/image.txt.
+    def test_current_returns_repository_and_digest_for_the_pipeline(self, pinner):
+        # Read back exactly as recorded: repository and digest, no registry
+        # host. train.yml prefixes the registry it resolves from the identity
+        # it assumed, so the account ID never has to be in Git.
         module, _ = pinner
         module.pin("pipeline", ref("pipeline"))
-        assert module.current("pipeline") == ref("pipeline")
+        assert module.current("pipeline") == f"fraud-detection-pipeline@{DIGEST}"
 
     def test_check_fails_on_an_unpinned_image(self, pinner, capsys):
         module, _ = pinner

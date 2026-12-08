@@ -115,6 +115,12 @@ jobs:
           fi
           echo "Kubeflow Pipelines is reachable"
 
+      - name: Install the AWS CLI
+        # See .github/actions/aws-cli: the runner image does not have it.
+        uses: ./.github/actions/aws-cli
+        with:
+          version: "2.43.4"
+
       - name: Resolve the pinned pipeline image
         id: image
         run: |
@@ -122,12 +128,25 @@ jobs:
           # The digest build-images.yml committed. Read from the repository
           # rather than rebuilt here: the pipeline must run the image that was
           # published and pinned, not one this job happens to produce.
-          IMAGE="$(python3 scripts/pin-images.py --print pipeline)"
-          if [[ "$IMAGE" != *@sha256:* ]]; then
-            echo "::error::pipeline image is not digest-pinned: ${IMAGE}"
+          #
+          # What is committed is `fraud-detection-pipeline@sha256:...` - the
+          # repository and the digest, with NO registry host. The host is
+          # `<account>.dkr.ecr.<region>.amazonaws.com`, and recording it would
+          # put the AWS account ID in Git, which the manifests deliberately
+          # avoid. So it is resolved here instead, from the identity this job
+          # already assumed.
+          PINNED="$(python3 scripts/pin-images.py --print pipeline)"
+          if [[ "$PINNED" != *@sha256:* ]]; then
+            echo "::error::pipeline image is not digest-pinned: ${PINNED}"
             echo "::error::run build-images.yml first"
             exit 1
           fi
+
+          ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+          REGISTRY="${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          IMAGE="${REGISTRY}/${PINNED}"
+          echo "pinned:   ${PINNED}"
+          echo "resolved: ${IMAGE}"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
 
       # The digest proves which image will run. This proves that image contains
@@ -225,7 +244,12 @@ jobs:
       - name: Install the KFP SDK
         # Pinned to the deployed Kubeflow Pipelines version: a newer SDK can
         # emit a pipeline spec the server rejects.
-        run: python3 -m pip install --quiet --disable-pip-version-check 'kfp==2.18.0' 'pyyaml'
+        #
+        # See .github/actions/kfp-client: the runner image has python3 but no
+        # pip and no ensurepip, so a plain `pip install` cannot work here.
+        uses: ./.github/actions/kfp-client
+        with:
+          kfp-version: "2.18.0"
 
       # Compiled once, with the parameter defaults a registered version should
       # carry, and used for both the registration and the run below. The run

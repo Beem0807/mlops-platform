@@ -123,20 +123,39 @@ def pin(image: str, new_ref: str) -> list[str]:
     _, _, digest = new_ref.partition(f"/{REPO_PREFIX}{image}@")
     digest = "@" + digest
 
+    # ── image.txt holds repository@digest, NOT the full reference ───────────
+    #
+    # The registry host is `<account>.dkr.ecr.<region>.amazonaws.com`, so
+    # writing a full reference records the AWS account ID and region in Git.
+    # Four files in gitops/crossplane/ state that neither is hardcoded in this
+    # repository, and they are right about the manifests - which store only the
+    # digest and leave the host as a Go template over the cluster Secret. This
+    # file was the one exception.
+    #
+    # The digest is the half that matters: it is what makes a pin a pin. The
+    # host is derivable, and every consumer already resolves it at runtime -
+    # build-images.yml from amazon-ecr-login, train.yml and pipeline.yml from
+    # the role they assume. Dropping it costs a prefix at the point of use and
+    # buys a repository that does not say which account it was deployed into.
+    #
+    # The repository name is kept so the file is self-describing: a reader sees
+    # which artifact is pinned, not a bare hash.
+    pinned = f"{REPO_PREFIX}{image}{digest}"
+
     changed = []
     for rel in TARGETS[image]:
         path = ROOT / rel
         if not path.exists():
             if rel.endswith("image.txt"):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(new_ref + "\n")
+                path.write_text(pinned + "\n")
                 changed.append(rel)
                 continue
             sys.exit(f"{rel} does not exist")
 
         if rel.endswith("image.txt"):
-            if path.read_text().strip() != new_ref:
-                path.write_text(new_ref + "\n")
+            if path.read_text().strip() != pinned:
+                path.write_text(pinned + "\n")
                 changed.append(rel)
             continue
 
@@ -164,11 +183,15 @@ def pin(image: str, new_ref: str) -> list[str]:
 def current(image: str) -> str:
     """Read the pin back. Used by the training workflow.
 
-    For the hoisted images this returns the VERSION, not a full reference -
-    the registry host is per-cluster and not knowable here. `--check` only
-    needs to see whether it is a digest, and nothing else reads these two.
-    The pipeline image, which IS read as a full reference, is stored whole in
-    pipelines/image.txt.
+    Returns what is recorded, which for every image is now account-free:
+
+      ingestion, monitoring   `@sha256:...`                  (manifest value)
+      pipeline                `fraud-detection-pipeline@sha256:...`
+
+    None of them includes the registry host - it is per-cluster, and recording
+    it would put the AWS account ID in Git. Callers that need a pullable
+    reference prefix the registry they resolved at runtime; `--check` only
+    needs to see whether a digest is present.
     """
     for rel in TARGETS[image]:
         path = ROOT / rel

@@ -326,7 +326,10 @@ def check_self_hosted_tools() -> None:
 
     # tool -> how its install step is recognised
     needs_install = {
-        "aws": "awscli-exe-linux",
+        # Both markers must be `uses:` lines, not mentions - the comments that
+        # explain these actions would otherwise satisfy the check on their own.
+        "aws": "uses: ./.github/actions/aws-cli",
+        "pip": "uses: ./.github/actions/kfp-client",
     }
     problems = []
     for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
@@ -334,7 +337,17 @@ def check_self_hosted_tools() -> None:
         if "platform-runners" not in text:
             continue
         for tool, marker in needs_install.items():
-            uses = _re.search(rf"(?m)^\s+{tool}\s+\S", text)
+            # Unanchored, and that matters: an anchored pattern missed
+            # `ACCOUNT="$(aws sts get-caller-identity ...)"` because the line
+            # does not START with the tool. The lookbehind keeps
+            # `aws-actions/configure-aws-credentials` and `python3-pip` from
+            # matching - a hyphen or word character before the name means it is
+            # part of a longer token, not an invocation.
+            pattern = (
+                r"python3 -m pip\s" if tool == "pip"
+                else rf"(?<![\w-]){tool}\s"
+            )
+            uses = _re.search(pattern, text)
             if uses and marker not in text:
                 problems.append(
                     f"{path.name} runs `{tool}` on platform-runners "

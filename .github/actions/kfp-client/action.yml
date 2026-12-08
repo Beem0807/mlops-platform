@@ -1,0 +1,68 @@
+name: KFP client
+description: >
+  Make `kfp` and `pyyaml` importable by python3 on a self-hosted runner.
+  Factored out because all three self-hosted workflows need it and all three
+  were doing it in a way that cannot work on the runner image.
+
+# ── Why this is not just `pip install` ──────────────────────────────────────
+#
+# `ghcr.io/actions/actions-runner` carries python3 but NOT pip:
+#
+#     /usr/bin/python3: No module named pip
+#
+# and not ensurepip either - Debian and Ubuntu move that into the python3-venv
+# package, so the usual `python3 -m ensurepip` bootstrap is absent for the same
+# reason pip is. There is no sudo on the runner, so apt is not an option.
+#
+# get-pip.py is upstream's documented bootstrap for exactly this situation.
+#
+# Installs are then done with `--target` rather than `--user`: Debian marks the
+# system interpreter EXTERNALLY-MANAGED (PEP 668), which makes pip refuse a
+# --user install into it. `--target` writes to a plain directory and touches
+# nothing system-owned, so it is unaffected - and PYTHONPATH makes the result
+# importable without a virtualenv, which would need the ensurepip that is
+# missing in the first place.
+inputs:
+  kfp-version:
+    description: kfp version to install
+    required: false
+    default: "2.18.0"
+  target:
+    description: directory to install into
+    required: false
+    default: /tmp/kfp-libs
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        KFP_VERSION: ${{ inputs.kfp-version }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+
+        if python3 -m pip --version >/dev/null 2>&1; then
+          echo "pip is present: $(python3 -m pip --version)"
+        else
+          echo "pip absent - bootstrapping with get-pip.py"
+          curl -fsSL -o /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py
+          # --no-warn-script-location: the scripts go somewhere not on PATH and
+          # we never call them; only `python3 -m pip` is used below.
+          python3 /tmp/get-pip.py --quiet --no-warn-script-location \
+            --target /tmp/pip-bootstrap
+          export PYTHONPATH="/tmp/pip-bootstrap${PYTHONPATH:+:$PYTHONPATH}"
+          echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+          echo "bootstrapped: $(python3 -m pip --version)"
+        fi
+
+        python3 -m pip install --quiet --disable-pip-version-check \
+          --target "$TARGET" "kfp==${KFP_VERSION}" pyyaml
+
+        # For every LATER step in the job.
+        echo "PYTHONPATH=${TARGET}${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+
+        PYTHONPATH="${TARGET}${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
+        import kfp, yaml
+        print(f"  kfp {kfp.__version__}, pyyaml {yaml.__version__} importable")
+        PY
