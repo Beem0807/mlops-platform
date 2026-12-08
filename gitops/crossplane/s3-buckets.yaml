@@ -21,6 +21,13 @@ spec:
           # Read from the ArgoCD cluster Secret the EKS platform maintains, so
           # no AWS account ID or region is hardcoded in this repository.
           region: '{{index .metadata.labels "region"}}'
+          # Tagged onto every resource below so a leftover is attributable
+          # to a cluster. terraform/scripts/cleanup.sh already treats a
+          # `Cluster` tag as grounds to sweep a bucket at the AWS level; without
+          # it, these resources are detected as orphans and never collected,
+          # because the only tags they carried - Workload, Component,
+          # Application, ManagedBy - name no cluster.
+          clusterName: '{{index .metadata.annotations "cluster-name"}}'
   template:
     metadata:
       name: 'crossplane-claims-s3-{{.nameNormalized}}'
@@ -91,6 +98,7 @@ spec:
                       Component: datasets
                       Application: fraud-detection
                       ManagedBy: crossplane
+                      Cluster: {{ .values.clusterName }}
 
               - apiVersion: s3.aws.m.upbound.io/v1beta1
                 kind: BucketVersioning
@@ -164,6 +172,7 @@ spec:
                       Component: artifacts
                       Application: fraud-detection
                       ManagedBy: crossplane
+                      Cluster: {{ .values.clusterName }}
 
               - apiVersion: s3.aws.m.upbound.io/v1beta1
                 kind: BucketVersioning

@@ -21,6 +21,13 @@ spec:
           # Read from the ArgoCD cluster Secret the EKS platform maintains, so
           # no AWS account ID or region is hardcoded in this repository.
           region: '{{index .metadata.labels "region"}}'
+          # Tagged onto every resource below so a leftover is attributable
+          # to a cluster. terraform/scripts/cleanup.sh already treats a
+          # `Cluster` tag as grounds to sweep a bucket at the AWS level; without
+          # it, these resources are detected as orphans and never collected,
+          # because the only tags they carried - Workload, Component,
+          # Application, ManagedBy - name no cluster.
+          clusterName: '{{index .metadata.annotations "cluster-name"}}'
   template:
     metadata:
       name: 'crossplane-claims-ecr-{{.nameNormalized}}'
@@ -70,10 +77,11 @@ spec:
                   name: fraud-detection-pipeline
                   namespace: mlops-system
                   annotations:
-                    crossplane.io/external-name: mlops/fraud-detection-pipeline
+                    crossplane.io/external-name: fraud-detection-pipeline
                 spec:
                   forProvider:
                     region: {{ .values.region }}
+                    forceDelete: true
                     imageTagMutability: IMMUTABLE
                     imageScanningConfiguration:
                       scanOnPush: true
@@ -84,6 +92,7 @@ spec:
                       Component: pipeline-image
                       Application: fraud-detection
                       ManagedBy: crossplane
+                      Cluster: {{ .values.clusterName }}
 
               - apiVersion: ecr.aws.m.upbound.io/v1beta1
                 kind: Repository
@@ -91,10 +100,11 @@ spec:
                   name: fraud-detection-ingestion
                   namespace: mlops-system
                   annotations:
-                    crossplane.io/external-name: mlops/fraud-detection-ingestion
+                    crossplane.io/external-name: fraud-detection-ingestion
                 spec:
                   forProvider:
                     region: {{ .values.region }}
+                    forceDelete: true
                     imageTagMutability: IMMUTABLE
                     imageScanningConfiguration:
                       scanOnPush: true
@@ -105,6 +115,7 @@ spec:
                       Component: ingestion-image
                       Application: fraud-detection
                       ManagedBy: crossplane
+                      Cluster: {{ .values.clusterName }}
 
               - apiVersion: ecr.aws.m.upbound.io/v1beta1
                 kind: Repository
@@ -112,10 +123,11 @@ spec:
                   name: fraud-detection-monitoring
                   namespace: mlops-system
                   annotations:
-                    crossplane.io/external-name: mlops/fraud-detection-monitoring
+                    crossplane.io/external-name: fraud-detection-monitoring
                 spec:
                   forProvider:
                     region: {{ .values.region }}
+                    forceDelete: true
                     imageTagMutability: IMMUTABLE
                     imageScanningConfiguration:
                       scanOnPush: true
@@ -126,6 +138,7 @@ spec:
                       Component: monitoring-image
                       Application: fraud-detection
                       ManagedBy: crossplane
+                      Cluster: {{ .values.clusterName }}
 
               - apiVersion: ecr.aws.m.upbound.io/v1beta1
                 kind: LifecyclePolicy
@@ -135,7 +148,7 @@ spec:
                 spec:
                   forProvider:
                     region: {{ .values.region }}
-                    repository: mlops/fraud-detection-pipeline
+                    repository: fraud-detection-pipeline
                     policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
                       \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
                       \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\
@@ -153,7 +166,7 @@ spec:
                 spec:
                   forProvider:
                     region: {{ .values.region }}
-                    repository: mlops/fraud-detection-ingestion
+                    repository: fraud-detection-ingestion
                     policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
                       \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
                       \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\
@@ -170,7 +183,7 @@ spec:
                 spec:
                   forProvider:
                     region: {{ .values.region }}
-                    repository: mlops/fraud-detection-monitoring
+                    repository: fraud-detection-monitoring
                     policy: "{\n  \"rules\": [\n    {\n      \"rulePriority\": 1,\n      \"description\": \"Expire untagged\
                       \ images after 3 days\",\n      \"selection\": {\n        \"tagStatus\": \"untagged\",\n       \
                       \ \"countType\": \"sinceImagePushed\",\n        \"countUnit\": \"days\",\n        \"countNumber\"\

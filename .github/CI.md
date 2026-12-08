@@ -25,7 +25,7 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 19 repo invariants (below) |
+| `scripts/verify.py` | 20 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
 Installs `kustomize` so the overlay render check uses it; without it the check falls back to `kubectl kustomize` rather than skipping. Preferring the standalone binary and skipping otherwise is how this check came to skip in CI while the overlay was emitting a Deployment the API server rejected.
@@ -62,6 +62,7 @@ Every check guards a **silent** failure — one that would not announce itself a
 | no mutable image tags | a tag can be moved to different bytes; a digest cannot |
 | downstream `{{ }}` escaped inside ApplicationSets | ArgoCD evaluates `{{ }}` **before** External Secrets, Prometheus or Grafana ever see it. Under `missingkey=error` the Application is never generated at all; without that option it would render empty, which is worse |
 | every ApplicationSet declares a destination | an Application with no destination lands wherever ArgoCD defaults, or is rejected by the AppProject - and the rejection names the project, not the file |
+| ECR repository names agree | an ECR name may contain a slash, so `mlops/fraud-detection-pipeline` is valid. Crossplane takes the name from `crossplane.io/external-name`; nothing connected that to what the workflow pushes to, and they diverged - the preflight reported three repositories missing while the console showed three present |
 | self-hosted workflows install what they use | `ghcr.io/actions/actions-runner` ships the runner and little else. A step that shells out to `aws` works on ubuntu-latest and fails on `platform-runners` with `aws: command not found`, attributed to whichever step called it first |
 | workflows parse | a YAML slip in `.github/workflows/` disables the workflow silently; GitHub does not report a file it cannot read |
 | README sync waves match the manifests | a wave edited in one place and not the other, so the documented ordering is not the deployed ordering |

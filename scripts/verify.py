@@ -347,6 +347,49 @@ def check_self_hosted_tools() -> None:
     )
 
 
+def check_ecr_names_agree() -> None:
+    """The name Crossplane creates must be the name the workflow pushes to.
+
+    An ECR repository name may contain a slash, so `mlops/fraud-detection-pipeline`
+    is valid. Crossplane takes the name from `crossplane.io/external-name`,
+    which is what AWS sees - and nothing connected that to the names
+    build-images.yml and the workload manifests use. They diverged: Crossplane
+    created three repositories with an `mlops/` prefix while every consumer
+    looked for the unprefixed name, so the build preflight reported all three
+    missing while the console showed three present.
+
+    Silent in the way that matters: both halves are internally consistent, and
+    the failure arrives much later as a repository that "does not exist".
+    """
+    import re as _re
+
+    ecr = (ROOT / "gitops" / "crossplane" / "ecr.yaml").read_text()
+    declared = set(_re.findall(r"crossplane\.io/external-name:\s*(\S+)", ecr))
+    # the lifecycle/policy resources reference the repository by name too
+    referenced = set(_re.findall(r"^\s*repository:\s*(\S+)\s*$", ecr, _re.M))
+
+    workflow = (ROOT / ".github" / "workflows" / "build-images.yml").read_text()
+    pushed = set(_re.findall(r"registry\s*\}\}/(\S+?):", workflow))
+    pushed |= set(_re.findall(r"REGISTRY\}/(\S+?)@", workflow))
+
+    problems = []
+    if declared != referenced:
+        problems.append(
+            f"ecr.yaml disagrees with itself: external-name {sorted(declared)} "
+            f"vs repository refs {sorted(referenced)}"
+        )
+    if pushed and not pushed <= declared:
+        problems.append(
+            f"build-images.yml pushes to {sorted(pushed - declared)}, which "
+            f"ecr.yaml does not create (it creates {sorted(declared)})"
+        )
+    record(
+        FAIL if problems else PASS,
+        f"ECR names agree ({len(declared)} repositories)",
+        "; ".join(problems),
+    )
+
+
 def check_pins_not_gitignored() -> None:
     """build-images.yml commits these with `git add -A`.
 
@@ -730,6 +773,7 @@ CHECKS = [
     check_compile_refuses_without_commit,
     check_workflows_parse,
     check_self_hosted_tools,
+    check_ecr_names_agree,
     check_applicationset_destinations,
     check_template_values,
     check_go_template_enabled,
