@@ -306,6 +306,47 @@ def check_sklearn_matches_serving_runtime() -> None:
     )
 
 
+def check_self_hosted_tools() -> None:
+    """A self-hosted runner has far less installed than ubuntu-latest.
+
+    `ghcr.io/actions/actions-runner` ships the runner and little else. The AWS
+    CLI, which GitHub-hosted images preinstall, is absent - so a workflow step
+    that shells out to `aws` works when written against a hosted runner and
+    fails on `platform-runners` with
+
+        aws: command not found
+
+    attributed to whichever step called it first. The same applies to any tool
+    the image does not carry.
+
+    This checks the one direction that is silent: a workflow that targets
+    platform-runners and invokes a tool without installing it first.
+    """
+    import re as _re
+
+    # tool -> how its install step is recognised
+    needs_install = {
+        "aws": "awscli-exe-linux",
+    }
+    problems = []
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        text = path.read_text()
+        if "platform-runners" not in text:
+            continue
+        for tool, marker in needs_install.items():
+            uses = _re.search(rf"(?m)^\s+{tool}\s+\S", text)
+            if uses and marker not in text:
+                problems.append(
+                    f"{path.name} runs `{tool}` on platform-runners "
+                    f"but never installs it"
+                )
+    record(
+        FAIL if problems else PASS,
+        "self-hosted workflows install what they use",
+        "; ".join(problems),
+    )
+
+
 def check_pins_not_gitignored() -> None:
     """build-images.yml commits these with `git add -A`.
 
@@ -688,6 +729,7 @@ CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
     check_workflows_parse,
+    check_self_hosted_tools,
     check_applicationset_destinations,
     check_template_values,
     check_go_template_enabled,

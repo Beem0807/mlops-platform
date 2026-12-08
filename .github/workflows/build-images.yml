@@ -147,6 +147,52 @@ jobs:
       # names neither the cause nor the fix.
       #
       # Checked up front so the failure explains itself.
+      - name: Install the AWS CLI
+        # The minimal ARC runner image does not have it.
+        #
+        # `ghcr.io/actions/actions-runner` ships the runner and little else.
+        # GitHub-hosted ubuntu-latest preinstalls the AWS CLI, so a workflow
+        # that works there fails here with:
+        #
+        #     aws: command not found
+        #
+        # reported against whichever step happens to call it first - which
+        # reads like a broken step rather than a missing tool.
+        #
+        # Pinned, not latest: awscli-exe-linux-x86_64.zip without a version is
+        # a moving target, and this repository does not use moving references
+        # for anything else it pulls.
+        #
+        # Installed under $HOME rather than /usr/local because the runner user
+        # has no sudo. --bin-dir holds exactly one binary, so putting it on
+        # PATH cannot shadow the interpreter - unlike adding a whole venv's bin
+        # directory, which is the mistake this repository already made once in
+        # ci.yml.
+        run: |
+          set -euo pipefail
+          version=2.43.4
+          curl -fsSL -o /tmp/awscliv2.zip \
+            "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${version}.zip"
+
+          # unzip is not guaranteed in this image either. python3 is - the
+          # pipeline steps run on it - and its zipfile module does not preserve
+          # the executable bit, hence the chmod.
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q /tmp/awscliv2.zip -d /tmp
+          else
+            python3 -m zipfile -e /tmp/awscliv2.zip /tmp/
+            chmod +x /tmp/aws/install /tmp/aws/dist/aws
+          fi
+
+          /tmp/aws/install \
+            --install-dir "$HOME/.awscli" \
+            --bin-dir "$HOME/.local/bin" \
+            --update
+
+          # $GITHUB_PATH applies to LATER steps, so this one calls it directly.
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/aws" --version
+
       - name: Check the ECR repositories exist
         run: |
           set -uo pipefail
