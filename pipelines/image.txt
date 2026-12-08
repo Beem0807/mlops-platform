@@ -1,1 +1,1 @@
-fraud-detection-pipeline@sha256:e354556480ada3e7a11ea8b573bb9a1494aaf925e4e4c960f9dbf542732cc796
+fraud-detection-pipeline@sha256:8f4a5e1e8e691af57d76cc54630367fdd0e082372db7b3f679ad176adac41102
