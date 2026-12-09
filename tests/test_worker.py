@@ -272,3 +272,99 @@ class TestCloneSafety:
 
         with pytest.raises(RuntimeError, match="refusing"):
             worker.clone_repo("git@github.com:owner/repo.git", "ghs_token", tmp_path)
+
+
+class TestAFailedRunFailsTheJob:
+    """A failure has to reach Kubernetes, not just the pod log.
+
+    The loop leaves a failed message on the queue on purpose - SQS redrive is
+    the retry mechanism. But it used to go on to `return 0`, so a run that
+    ingested nothing was recorded as a SUCCESS. `kube_job_status_failed` stayed
+    at zero, which is the series FraudIngestionJobsFailing alerts on, so the
+    alert built for exactly this could not fire. The only evidence was a
+    traceback in a pod nobody was tailing and, three receives later, a DLQ
+    message.
+
+    These test the accounting, not the retry: what Kubernetes is told changed,
+    what SQS is told did not.
+    """
+
+    def test_a_clean_run_still_succeeds(self):
+        from ingestion import worker
+
+        assert worker._exit_code([]) == 0
+
+    def test_any_failure_is_non_zero(self):
+        from ingestion import worker
+
+        assert worker._exit_code(["transient"]) == 1
+        assert worker._exit_code(["github app credentials"]) == 1
+
+    def test_mixed_failures_are_still_one_failure(self):
+        from ingestion import worker
+
+        assert worker._exit_code(["transient", "github app credentials"]) == 1
+
+    def test_both_exit_paths_report_failures(self):
+        """The drain exit and the --max-batches exit.
+
+        Two `return` statements leave this loop, and reporting on only one
+        would make the exit code depend on which path the run happened to take
+        - a queue that emptied versus a queue that hit the batch bound.
+        """
+        import ast
+        import inspect
+
+        from ingestion import worker
+
+        tree = ast.parse(inspect.getsource(worker.main))
+
+        # --check-auth is excluded on purpose, and it is the only exclusion.
+        # It returns before the queue is touched, so there is no message
+        # outcome to account for and a bare 0 is the honest answer. Every
+        # other exit happens after messages may have failed.
+        preflight: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If) and "check_auth" in ast.dump(node.test):
+                preflight = {
+                    inner.lineno for inner in ast.walk(node)
+                    if isinstance(inner, ast.Return)
+                }
+
+        returns = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Return)
+            and node.value is not None
+            and node.lineno not in preflight
+        ]
+        bare_zero = [
+            node.lineno for node in returns
+            if isinstance(node.value, ast.Constant) and node.value.value == 0
+        ]
+        assert not bare_zero, (
+            f"main() returns a bare 0 at line(s) {bare_zero} (relative to main); "
+            "a run whose messages failed would be recorded as a successful Job"
+        )
+        via_helper = [
+            node for node in returns
+            if isinstance(node.value, ast.Call)
+            and getattr(node.value.func, "id", "") == "_exit_code"
+        ]
+        assert len(via_helper) >= 2, (
+            "expected both the drain exit and the --max-batches exit to go "
+            f"through _exit_code; found {len(via_helper)}"
+        )
+
+    def test_auth_errors_are_labelled_permanent_not_transient(self):
+        """The log line is the diagnosis, so the wording is behaviour.
+
+        "transient failure" sent someone looking for a network fault while a
+        wrong installation id burned its three receives into the DLQ.
+        """
+        import inspect
+
+        from ingestion import worker
+
+        source = inspect.getsource(worker.main)
+        assert "except GitHubAuthError:" in source
+        assert "PERMANENT failure" in source

@@ -706,9 +706,57 @@ gh run list --workflow=train.yml                      # CI submitted a run
 | InferenceService stuck in init | model or reference data missing | complete a training run before setting the label |
 | InferenceService never Ready | `modelUri` points at a version that does not exist | check the init container logs |
 | Pods `ContainerCreating`, `aws-cni ... failed to assign an IP address` | subnet or node IP exhaustion | see VPC sizing in the platform's `terraform/README.md` |
+| Ingestion Job logs `token request returned 404` | the GitHub App's installation id in Secrets Manager does not belong to its app id — a dropped digit does this, and `18514880` looks as valid as `185148801` | the error now lists the installations the App does have; correct `githubAppInstallationId`, then force a resync (below) |
+| Ingestion Job logs `ModuleNotFoundError` | the image predates a requirements change | re-run `build-images.yml`; the Job runs the pinned digest, not this checkout |
 
 ---
 
+
+### Checking the GitHub App before a dataset needs it
+
+The ingestion worker's App credential is the one input nothing else validates.
+It is not in Git, so `scripts/verify.py` cannot see it, and an installation id
+is numeric, so a Terraform `validation` block cannot tell a truncated one from
+a whole one. The credential is also used **only** when a dataset arrives, so a
+wrong value sits undetected until the first upload — which may be weeks after
+the secret was written.
+
+So check it when you set it, not when you need it:
+
+```bash
+IMAGE=$(kubectl get scaledjob fraud-detection-ingestion -n mlops-system \
+  -o jsonpath='{.spec.jobTargetRef.template.spec.containers[0].image}')
+
+kubectl run app-auth-check --rm -i --restart=Never -n mlops-system \
+  --image="$IMAGE" \
+  --overrides='{"spec":{"serviceAccountName":"mlops-pipeline","containers":[{
+      "name":"app-auth-check","image":"'"$IMAGE"'","args":["--check-auth"],
+      "env":[
+        {"name":"GITHUB_APP_ID","valueFrom":{"secretKeyRef":{"name":"mlops-ingestion-github-app","key":"app-id"}}},
+        {"name":"GITHUB_APP_INSTALLATION_ID","valueFrom":{"secretKeyRef":{"name":"mlops-ingestion-github-app","key":"installation-id"}}},
+        {"name":"GITHUB_APP_PRIVATE_KEY","valueFrom":{"secretKeyRef":{"name":"mlops-ingestion-github-app","key":"private-key"}}}
+      ]}]}}'
+```
+
+`--check-auth` mints an installation token and exits. It touches no queue and
+no repository, and prints a token length rather than any part of the token. On
+failure the message names the configured installation id alongside the ones the
+App actually has, which is the comparison a bare `404: Not Found` withholds.
+
+After correcting the secret, External Secrets has a `refreshInterval: 1h`, so
+force it rather than waiting:
+
+```bash
+kubectl annotate externalsecret -n mlops-system mlops-ingestion-github-app \
+  force-sync="$(date +%s)" --overwrite
+kubectl get secret -n mlops-system mlops-ingestion-github-app \
+  -o jsonpath='{.data.installation-id}' | base64 -d; echo
+```
+
+A failed ingestion now exits non-zero, so the Job is recorded as failed and
+`FraudIngestionJobsFailing` fires. It used to exit 0 — the message stayed
+queued and retried correctly, but Kubernetes recorded a success, so the alert
+built for this could not fire and the only evidence was a pod log.
 
 ## What this does not cover
 

@@ -355,12 +355,83 @@ class TestTheTwoWorkflowsDoNotRace:
         concurrency = workflow("train.yml")["concurrency"]
         assert concurrency["cancel-in-progress"] is False
 
-    def test_both_workflows_use_self_hosted_runners(self):
-        # The KFP API and the BuildKit sidecar are both in-cluster.
+    def test_the_working_jobs_use_self_hosted_runners(self):
+        """The KFP API and the BuildKit sidecar are both in-cluster.
+
+        Only jobs that run steps are checked. Each of these workflows also has
+        a `gate` job, which is a `uses:` call to validate.yml and therefore
+        carries no `runs-on` of its own - the next test is about where that one
+        runs, and the answer is the opposite.
+        """
         for name in ("train.yml", "build-images.yml", "pipeline.yml"):
             jobs = workflow(name)["jobs"]
-            for job in jobs.values():
-                assert job["runs-on"] == "platform-runners", name
+            doers = {n: j for n, j in jobs.items() if "uses" not in j}
+            assert doers, f"{name} has no job that runs steps"
+            for job_name, job in doers.items():
+                assert job.get("runs-on") == "platform-runners", f"{name}:{job_name}"
+
+    def test_the_heavy_workflows_are_gated_on_validation(self):
+        """Nothing builds, registers or trains before the checks pass.
+
+        Before this edge existed all four workflows were independent `on: push`
+        triggers racing each other, so a commit that failed a repo invariant
+        still built an image, pushed it to ECR and committed the digest pin -
+        which is the pin train.yml then resolves. The red X appeared beside a
+        green build rather than instead of it.
+        """
+        for name in ("train.yml", "build-images.yml", "pipeline.yml"):
+            jobs = workflow(name)["jobs"]
+            gates = {n for n, j in jobs.items() if "uses" in j}
+            assert gates, f"{name} has no gate job"
+            for gate in gates:
+                assert jobs[gate]["uses"].endswith("validate.yml"), f"{name}:{gate}"
+            for job_name, job in jobs.items():
+                if job_name in gates:
+                    continue
+                needs = job.get("needs")
+                needs = [needs] if isinstance(needs, str) else (needs or [])
+                assert gates & set(needs), (
+                    f"{name}:{job_name} does not need the gate, so it runs "
+                    "whether validation passed or not"
+                )
+
+    def test_the_gate_does_not_depend_on_the_cluster(self):
+        """validate.yml must stay on GitHub-hosted runners.
+
+        If the gate ran on `platform-runners`, a broken ARC deployment would
+        block build-images.yml - which is how the fix for a broken ARC
+        deployment ships. The gate has to work when the cluster does not.
+        """
+        for job_name, job in workflow("validate.yml")["jobs"].items():
+            assert job["runs-on"] == "ubuntu-latest", job_name
+
+    def test_the_gate_carries_no_concurrency_of_its_own(self):
+        """Cancellation belongs to the caller.
+
+        ci.yml cancels superseded runs of itself. Were that block inherited by
+        validate.yml, two runs in the same group - a standalone ci.yml run and
+        a caller's gate - would cancel each other, and a cancelled gate FAILS
+        the job that needed it.
+        """
+        assert "concurrency" not in workflow("validate.yml")
+
+    def test_validation_still_runs_on_pull_requests(self):
+        """Which is why ci.yml exists at all now that validate.yml holds the jobs.
+
+        validate.yml is `workflow_call` only, and the three gated workflows are
+        pushes to main with path filters. Without ci.yml a pull request would
+        get no checks, and so would any push touching only gitops/, kustomize/,
+        docs/ or scripts/ - which is where most of the invariants live.
+        """
+        triggers = workflow("ci.yml")[True]
+        assert "pull_request" in triggers
+        assert "main" in triggers["push"]["branches"]
+
+        called = workflow("validate.yml")[True]
+        assert set(called) == {"workflow_call"}, (
+            "validate.yml gained a trigger of its own; ci.yml's concurrency no "
+            "longer protects a caller's gate from cancellation"
+        )
 
 
 class TestIdentityIsCompiledInNotParameterised:

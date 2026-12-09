@@ -56,7 +56,7 @@ from botocore.exceptions import ClientError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ingestion.events import RejectedEvent, UploadEvent, parse  # noqa: E402
-from ingestion.github_auth import resolve_token  # noqa: E402
+from ingestion.github_auth import GitHubAuthError, resolve_token  # noqa: E402
 from preprocessing.validate import validate  # noqa: E402
 
 LOG = logging.getLogger("ingestion")
@@ -266,6 +266,32 @@ def handle_message(message: dict, args, s3, workdir: Path) -> bool:
     return True
 
 
+def _exit_code(failures: list[str]) -> int:
+    """Non-zero when any message failed, and the reason it has to be.
+
+    The loop below deliberately leaves a failed message on the queue - SQS
+    redrive is the retry mechanism and it is the right one. But the Job used to
+    go on to `return 0`, so Kubernetes recorded a SUCCESS for a run that
+    ingested nothing. `kube_job_status_failed` stayed at zero, which is the
+    series FraudIngestionJobsFailing alerts on, so the alert built for exactly
+    this could not fire. The only evidence was a traceback in a pod log and,
+    three receives later, a message in the DLQ.
+
+    A non-zero exit makes the Job fail, which is what the alert watches. The
+    message still stays queued; this changes what Kubernetes is told, not what
+    SQS is told.
+    """
+    if not failures:
+        return 0
+    LOG.error(
+        "%d message(s) failed (%s) - exiting non-zero so the Job is recorded as "
+        "failed and FraudIngestionJobsFailing can fire",
+        len(failures),
+        ", ".join(sorted(set(failures))),
+    )
+    return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -298,11 +324,51 @@ def main() -> int:
         action="store_true",
         help="Do everything except push the commit.",
     )
+    parser.add_argument(
+        "--check-auth",
+        action="store_true",
+        help=(
+            "Mint an installation token and exit. Touches no queue and no "
+            "repository. Run this after setting the App secret, rather than "
+            "finding out when a dataset arrives weeks later."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s"
     )
+
+    # ── Before touching AWS ─────────────────────────────────────────────────
+    #
+    # The credential is the one input to this worker that nothing else
+    # validates. It is not in Git, so scripts/verify.py cannot see it; it is
+    # numeric, so a Terraform `validation` block cannot tell a truncated
+    # installation id from a whole one - 18514880 is as valid-looking as
+    # 185148801, and that single dropped digit is a real bug this platform
+    # shipped. Nothing noticed until a dataset arrived, because this code path
+    # runs only when one does.
+    #
+    # So the check is available on demand, to be run where the secret is set
+    # rather than where it is first used:
+    #
+    #   kubectl run auth-check --rm -it --restart=Never -n mlops-system \
+    #     --image=<ingestion image> --serviceaccount=mlops-pipeline \
+    #     --env=... -- --check-auth
+    #
+    # See docs/deployment.md.
+    if args.check_auth:
+        token = resolve_token()
+        if token is None:
+            LOG.error(
+                "no App credentials configured: set GITHUB_APP_ID, "
+                "GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PRIVATE_KEY_FILE"
+            )
+            return 1
+        # Deliberately prints no part of the token, not even a prefix - a
+        # length is enough to distinguish "minted" from "empty string".
+        LOG.info("minted an installation token (%d chars) - credentials work", len(token))
+        return 0
 
     session = boto3.Session(region_name=args.region)
     sqs = session.client("sqs")
@@ -311,6 +377,7 @@ def main() -> int:
     LOG.info("polling %s", queue_url)
 
     handled = 0
+    failures: list[str] = []
     while True:
         received = sqs.receive_message(
             QueueUrl=queue_url,
@@ -325,7 +392,7 @@ def main() -> int:
                 # the timing was unlucky: SQS held the connection for
                 # WAIT_SECONDS waiting for anything to arrive.
                 LOG.info("queue empty after %d batch(es) - exiting", handled)
-                return 0
+                return _exit_code(failures)
             continue
 
         for message in messages:
@@ -335,10 +402,20 @@ def main() -> int:
                     sqs.delete_message(
                         QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"]
                     )
+            except GitHubAuthError:
+                # Not transient, and saying so matters. A wrong installation id
+                # or a bad key fails identically on every retry, so the honest
+                # description is "misconfigured", not "try again". Labelling it
+                # transient sent someone looking for a network fault while the
+                # message burned its three receives into the DLQ - 45 minutes
+                # of apparent retrying at the 900s visibility timeout.
+                failures.append("github app credentials")
+                LOG.exception("PERMANENT failure - the App credentials are wrong")
             except Exception:
                 # Left on the queue on purpose. The visibility timeout returns
                 # it and the redrive policy sends it to the DLQ on the third
                 # failure.
+                failures.append("transient")
                 LOG.exception("transient failure - leaving the message queued")
             finally:
                 shutil.rmtree(workdir, ignore_errors=True)
@@ -352,7 +429,11 @@ def main() -> int:
                 "stopping after %d batches (--max-batches) - more may be queued",
                 handled,
             )
-            return 0
+            # The same accounting as the drain exit above. Hitting the batch
+            # bound is not itself a failure, but a failure that happened before
+            # hitting it still has to be reported - otherwise the exit code
+            # depends on which of the two paths the loop happened to leave by.
+            return _exit_code(failures)
 
 
 if __name__ == "__main__":

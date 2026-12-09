@@ -129,26 +129,42 @@ def installation_token(
         ) from exc
 
     url = f"{GITHUB_API}/app/installations/{installation_id}/access_tokens"
+    # Bound rather than passed inline, because the 404 path below reuses them
+    # to ask which installations this App has.
+    headers = {
+        "Authorization": f"Bearer {assertion}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
     try:
-        response = requests.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {assertion}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            timeout=REQUEST_TIMEOUT,
-        )
+        response = requests.post(url, headers=headers, timeout=REQUEST_TIMEOUT)
     except requests.RequestException as exc:
         raise GitHubAuthError(f"token request failed: {exc}") from exc
 
     if response.status_code != 201:
         # The body carries GitHub's reason and no credential, so it is safe to
-        # surface. 401 here means the JWT was rejected: wrong App id, wrong
-        # key, or a clock far enough out that iat/exp did not validate.
-        raise GitHubAuthError(
-            f"token request returned {response.status_code}: {response.text[:300]}"
-        )
+        # surface. The status code says which half is wrong, and the two are
+        # worth telling apart because they have different fixes:
+        #
+        #   401  the JWT was rejected - wrong app id, wrong key, or a clock far
+        #        enough out that iat/exp did not validate.
+        #   404  the JWT was ACCEPTED and this App has no installation with
+        #        that id. The credential is fine; the installation id is not.
+        #
+        # GitHub's 404 body says only "Not Found", which reads like a wrong URL
+        # or a permissions problem. It cost an afternoon once, so on a 404 we
+        # ask the question the caller actually needs answered - which
+        # installations does this App have? - and put the comparison in the
+        # error. The App's own JWT is authorised for that listing.
+        detail = f"token request returned {response.status_code}: {response.text[:300]}"
+        if response.status_code == 404:
+            detail += (
+                f"\n  The JWT was accepted, so the app id ({app_id}) and the "
+                f"private key are consistent."
+                f"\n  Configured installation id: {installation_id}"
+                f"\n  {_describe_installations(headers)}"
+            )
+        raise GitHubAuthError(detail)
 
     payload = response.json()
     token = payload.get("token")
@@ -161,6 +177,43 @@ def installation_token(
         payload.get("expires_at", "unknown"),
     )
     return token
+
+
+def _describe_installations(headers: dict[str, str]) -> str:
+    """What installations does the App that signed this JWT actually have?
+
+    Best effort by design: this runs only on the failure path, to turn a bare
+    "Not Found" into a comparison. If the listing itself fails there is nothing
+    useful to add and the original status code is still the error.
+    """
+    try:
+        listed = requests.get(
+            f"{GITHUB_API}/app/installations", headers=headers, timeout=REQUEST_TIMEOUT
+        )
+    except requests.RequestException as exc:
+        return f"Could not list the App's installations: {exc}"
+
+    if listed.status_code != 200:
+        return f"Listing the App's installations returned {listed.status_code}."
+
+    try:
+        installations = listed.json()
+    except ValueError:
+        return "The App's installation listing was not JSON."
+
+    if not installations:
+        # A real state, and a different fix: the App exists and is installed
+        # nowhere, so no id would work.
+        return (
+            "This App has NO installations. Install it on the account or "
+            "repository first, then record the installation id it is given."
+        )
+
+    found = ", ".join(
+        f"{item.get('id')} on {(item.get('account') or {}).get('login', '?')}"
+        for item in installations
+    )
+    return f"Installations this App does have: {found}"
 
 
 def resolve_token() -> str | None:

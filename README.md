@@ -224,14 +224,14 @@ pipelines/
                                 runnable from its UI in one click. The compiled
                                 YAML is a build artifact and is gitignored
 
-tests/                          pytest suite - 373 tests, no network, no AWS
+tests/                          pytest suite - 387 tests, no network, no AWS
   conftest.py                   sys.path = the images' PYTHONPATH, so a test
                                 imports exactly what a container imports
   test_events.py                the SQS trust boundary (26)
   test_publish_model.py         registry version -> servable prefix (28)
   test_preprocessing.py         validation gate + preprocessing (27)
   test_payloads.py              KServe payload-log decode (27)
-  test_github_auth.py           App JWT, verified cryptographically (19)
+  test_github_auth.py           App JWT, verified cryptographically (24)
   test_schema.py                the dataset contract (19)
   test_drift.py                 drift detection (17)
   test_drift_fixture.py         what each --mode actually perturbs (12)
@@ -240,10 +240,10 @@ tests/                          pytest suite - 373 tests, no network, no AWS
   test_pin_images.py            digest pinning + image-input drift (24)
   test_submit_run.py            commit resolution at the repo boundary (15)
   test_image_source_sha.py      image provenance read from the image (25)
-  test_workflows.py             triggers, identity vs inputs, gates (53)
+  test_workflows.py             triggers, identity vs inputs, gates (57)
   test_upload_pipeline.py       DAG registered as a commit/digest pair (19)
   test_template_escaping.py     ArgoCD's {{ }} vs every downstream engine (9)
-  test_worker.py                worker end to end, moto + real git (9, marked slow)
+  test_worker.py                worker end to end, moto + real git (14, marked slow)
 pytest.ini
 
 scripts/

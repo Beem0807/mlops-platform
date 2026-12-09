@@ -179,6 +179,99 @@ class TestFailures:
             installation_token()
 
 
+class TestA404SaysWhatIsWrong:
+    """The real incident, as tests.
+
+    A truncated installation id - 18514880 recorded for an installation that
+    is 185148801 - produced `token request returned 404: {"message":"Not
+    Found"}`. The JWT was fine; GitHub returns 404, not 401, when the
+    credential authenticates and the installation id does not belong to it.
+    "Not Found" reads like a wrong URL, and diagnosing it took a detour through
+    the API by hand.
+
+    So a 404 now asks the App which installations it has and puts the
+    comparison in the message. These tests pin the comparison, because an error
+    string nobody asserts on is an error string that quietly loses its detail.
+    """
+
+    def _wire(self, monkeypatch, pem, installations, listing_status=200):
+        monkeypatch.setattr(
+            auth.requests, "post",
+            lambda *a, **k: FakeResponse(404, {"message": "Not Found"}),
+        )
+        monkeypatch.setattr(
+            auth.requests, "get",
+            lambda *a, **k: FakeResponse(listing_status, installations),
+        )
+
+    def test_names_the_configured_id_and_the_real_one(self, keypair, monkeypatch):
+        pem, _ = keypair
+        self._wire(monkeypatch, pem, [
+            {"id": 185148801, "account": {"login": "Beem0807"}},
+        ])
+        with pytest.raises(GitHubAuthError) as caught:
+            installation_token(app_id=APP_ID, installation_id="18514880", private_key=pem)
+        message = str(caught.value)
+        # Both numbers, so the dropped digit is visible side by side.
+        assert "18514880" in message
+        assert "185148801" in message
+        assert "Beem0807" in message
+
+    def test_says_the_jwt_was_accepted(self, keypair, monkeypatch):
+        """Which half to stop suspecting.
+
+        Without this the natural next step is regenerating the private key,
+        which cannot help: a bad key gives 401.
+        """
+        pem, _ = keypair
+        self._wire(monkeypatch, pem, [{"id": 1, "account": {"login": "x"}}])
+        with pytest.raises(GitHubAuthError) as caught:
+            installation_token(app_id=APP_ID, installation_id="9", private_key=pem)
+        assert "JWT was accepted" in str(caught.value)
+
+    def test_an_app_installed_nowhere_says_so(self, keypair, monkeypatch):
+        """A different state with a different fix - no id would have worked."""
+        pem, _ = keypair
+        self._wire(monkeypatch, pem, [])
+        with pytest.raises(GitHubAuthError) as caught:
+            installation_token(app_id=APP_ID, installation_id="9", private_key=pem)
+        assert "NO installations" in str(caught.value)
+
+    def test_a_failed_listing_does_not_mask_the_original_error(self, keypair, monkeypatch):
+        """Best effort means best effort.
+
+        The 404 is the error. If the extra lookup also fails there is nothing
+        to add, and swallowing the status code to report a secondary failure
+        would be worse than saying nothing.
+        """
+        pem, _ = keypair
+        self._wire(monkeypatch, pem, {}, listing_status=500)
+        with pytest.raises(GitHubAuthError) as caught:
+            installation_token(app_id=APP_ID, installation_id="9", private_key=pem)
+        message = str(caught.value)
+        assert "returned 404" in message
+        assert "500" in message
+
+    def test_a_401_is_not_given_the_installation_treatment(self, keypair, monkeypatch):
+        """401 means the credential is wrong, so listing installations needs it too.
+
+        Reporting "this App has no installations" for a rejected JWT would send
+        the reader after the wrong half.
+        """
+        pem, _ = keypair
+        monkeypatch.setattr(
+            auth.requests, "post",
+            lambda *a, **k: FakeResponse(401, {"message": "Bad credentials"}),
+        )
+        def must_not_be_called(*a, **k):  # pragma: no cover
+            raise AssertionError("listed installations for a 401")
+        monkeypatch.setattr(auth.requests, "get", must_not_be_called)
+        with pytest.raises(GitHubAuthError) as caught:
+            installation_token(app_id=APP_ID, installation_id="9", private_key=pem)
+        assert "returned 401" in str(caught.value)
+        assert "JWT was accepted" not in str(caught.value)
+
+
 class TestCredentialSources:
     def test_private_key_from_a_file(self, keypair, captured, tmp_path, monkeypatch):
         # The production path. A multi-line PEM through an env var is liable to
