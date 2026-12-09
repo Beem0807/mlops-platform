@@ -600,15 +600,74 @@ batch_size.go             batching by count
 batch_timed.go            batching by interval
 ```
 
-So the configuration is a block on the InferenceService, and nothing else:
+**But the store is NOT configured on the InferenceService, and the fields that
+look like they configure it are ignored.** This cost a working drift pipeline
+and is the least discoverable thing in this document.
+
+The agent constructs a store only when `--log-store-path` is non-empty:
+
+```go
+// cmd/agent/main.go
+if logStorePath != nil && *logStorePath != "" {
+    store, err = kfslogger.NewStoreForScheme(logUrlParsed.Scheme, *logStorePath, marshaller, log)
+}
+```
+
+and that flag comes from the **controller's** config, never from the isvc:
+
+```go
+// pkg/webhook/admission/pod/agent_injector.go
+storagePath := ""
+if ag.loggerConfig.Store != nil {
+    if ag.loggerConfig.Store.Path != nil {
+        storagePath = *ag.loggerConfig.Store.Path
+    }
+}
+```
+
+`ag.loggerConfig` is the `logger` key of the `inferenceservice-config`
+ConfigMap. Only two settings travel from the InferenceService to the agent, as
+internal pod annotations — `logger-sink-url` and `logger-mode`;
+`pkg/constants/constants.go` defines no others for the logger. `BatchSize`,
+`BatchInterval`, `MarshallerURL` and `Store` are all fields of `LoggerConfig`,
+read from the ConfigMap.
+
+So `logger.storage`, `logger.batchSize` and `logger.batchInterval` on an
+InferenceService are valid per the CRD and have no effect. With the chart's
+default `logger` JSON — which has no `storage` key — the agent accepts every
+batch and drops it:
+
+```
+{"severity":"ERROR","caller":"logger/dispatcher.go:55",
+ "message":"Logger store not configured, cannot store batch"}
+```
+
+That line appears in the predictor's `agent` container and nowhere else. The
+InferenceService stays Ready, predictions are correct, `observations/` stays
+empty, and the drift dashboard reads `No data`.
+
+`kserve-resources` hardcodes that JSON in
+`files/common/configmap-patch.yaml` and exposes only `agent.image`/`agent.tag`,
+so there is no Helm value for it either. The working configuration is split:
 
 ```yaml
+# gitops/fraud-detection/inference-service.yaml - bucket and prefix
 logger:
   mode: all              # enum: all | request | response
   url: s3://nabeem-fraud-detection-artifacts/observations
-  batchSize: 100
-  batchInterval: 60s
 ```
+
+```json
+// gitops/kserve/kserve-logger-store.yaml - whether a store exists, and how
+"storage": { "path": "payloads", "parameters": { "format": "parquet" } },
+"batchSize": 100,
+"batchInterval": "60s"
+```
+
+`format` is load-bearing: the default is `json`, and `payloads.py` filters on
+`.endswith(".parquet")`, so the wrong format writes objects the consumer skips
+without complaint. `path` only has to be non-empty — its value becomes an extra
+key segment.
 
 Two details that shape the consumer, both read out of the source rather than
 assumed:
@@ -623,7 +682,7 @@ why `src/monitoring/payloads.py` exists.
 **There is no date partitioning.** The object key is
 
 ```
-<prefix>/<namespace>/<inferenceService>/<component>/<id>-<request|response>.parquet
+<prefix>/<namespace>/<inferenceService>/<component>/payloads/<id>-<request|response>.parquet
 ```
 
 keyed by request id. Selecting "the last six hours" therefore means listing the

@@ -260,10 +260,22 @@ Confirm it took effect against AWS rather than against the manifest:
 ```bash
 ALB=$(kubectl get ingress -n mlops fraud-detection \
   -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-SG=$(aws elbv2 describe-load-balancers \
-  --query "LoadBalancers[?DNSName=='$ALB'].SecurityGroups[]" --output text)
-aws ec2 describe-security-groups --group-ids $SG \
-  --query 'SecurityGroups[].IpPermissions[].IpRanges[].CidrIp' --output text
+
+# The command substitution is inlined deliberately. The controller attaches TWO
+# security groups to the ALB - a frontend one carrying the listener rules and a
+# shared backend one - so `--output text` returns two tab-separated ids. zsh
+# does not word-split an unquoted `$SG`, so assigning them to a variable first
+# passes both as a single argument:
+#
+#   An error occurred (InvalidGroupId.Malformed) ... Invalid id:
+#   "sg-01ca4dfbc127d067c      sg-04dda772e20ec41cf"
+#
+# zsh does split the result of `$(...)`, which is why this form works in both
+# shells. `${=SG}` is the zsh-only alternative.
+aws ec2 describe-security-groups \
+  --group-ids $(aws elbv2 describe-load-balancers \
+    --query "LoadBalancers[?DNSName=='$ALB'].SecurityGroups[]" --output text) \
+  --query 'SecurityGroups[].{SG:GroupId,Allows:IpPermissions[].{Port:FromPort,Cidrs:IpRanges[].CidrIp}}'
 ```
 
 That must print your CIDR and not `0.0.0.0/0`. `scripts/verify.py` fails the

@@ -71,6 +71,25 @@ spec:
           # generated models/m-<uuid>/ path, so a reviewer can see which version
           # is being promoted.
           modelUri: 's3://nabeem-fraud-detection-artifacts/models/fraud-detection/2'
+
+          # ── Where payload logs go ────────────────────────────────────────
+          #
+          # Hoisted for the same reason as modelUri: it is an S3 location a
+          # human edits, and the alternative is finding it buried in
+          # spec.predictor.logger two hundred lines down.
+          #
+          # It is also HALF OF A PAIR, in a different sense than the promotion
+          # fields. The agent writes here; the drift exporter reads here, via
+          # PAYLOAD_LOGS in gitops/fraud-detection/drift-exporter.yaml, which
+          # hoists the same literal. Point one at a prefix the other does not
+          # read and the exporter reports no data while serving looks perfect -
+          # so scripts/verify.py resolves both and fails if they differ.
+          #
+          # The bucket and prefix come from here. Whether a store exists at
+          # all, and whether it writes parquet, comes from
+          # gitops/kserve/kserve-logger-store.yaml - see the logger block below
+          # for why those cannot be set on an InferenceService.
+          observationsUri: 's3://nabeem-fraud-detection-artifacts/observations'
   template:
     metadata:
       name: 'mlops-fraud-detection-isvc-{{.nameNormalized}}'
@@ -330,13 +349,37 @@ spec:
                     # request rows are what monitoring reads - but responses
                     # cost little and make a prediction traceable to its input.
                     #
-                    # Batching matters: without it every inference is one S3
-                    # PUT. 100 records or 60 seconds, whichever comes first.
+                    # ONLY `mode` and `url` take effect here. That is not a
+                    # style choice - it is the whole shape of this feature in
+                    # v0.21.0, and it is worth knowing before adding a field.
+                    #
+                    # The agent receives exactly two settings from an
+                    # InferenceService, passed as internal pod annotations
+                    # (pkg/constants/constants.go defines no others for the
+                    # logger): logger-sink-url and logger-mode. Everything else
+                    # the LoggerSpec declares - `storage`, `batchSize`,
+                    # `batchInterval`, `marshallerUrl` - is read by the
+                    # injector from the CONTROLLER's config, not from here:
+                    #
+                    #   storagePath := ""
+                    #   if ag.loggerConfig.Store != nil { ... }
+                    #
+                    # So `batchSize: 100` and `batchInterval: 60s` were set on
+                    # this spec for months and did nothing. They now live in
+                    # gitops/kserve/kserve-logger-store.yaml, which patches the
+                    # `logger` key of inferenceservice-config and is where the
+                    # blob store is enabled at all. Without that patch the
+                    # agent accepts every batch and discards it:
+                    #
+                    #   "message":"Logger store not configured, cannot store batch"
+                    #
+                    # The CRD accepts the fields either way, so nothing warns.
+                    # scripts/verify.py checks that this url and that patch
+                    # still agree on bucket and prefix.
                     logger:
                       mode: all
-                      url: s3://nabeem-fraud-detection-artifacts/observations
-                      batchSize: 100
-                      batchInterval: 60s
+                      # From .values.observationsUri, at the top of this file.
+                      url: '{{ .values.observationsUri }}'
 
                     # Serving sits on the default node pool, not the tainted
                     # core pool - that one is for platform control plane

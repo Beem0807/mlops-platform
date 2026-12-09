@@ -22,9 +22,16 @@ Two columns matter here:
 
 Object keys look like
 
-    <prefix>/<namespace>/<inferenceService>/<component>/<id>-<request|response>.parquet
+    <prefix>/<namespace>/<inferenceService>/<component>/payloads/<id>-<request|response>.parquet
 
-which is worth knowing for one reason: there is no date partitioning. Keys are
+The `payloads` segment is not ours and not a convention: it is the
+`storage.path` from the cluster-wide logger config, which KServe appends after
+the component and which has to be non-empty for the blob store to be
+constructed at all. See gitops/kserve/kserve-logger-store.yaml. The listing
+below is recursive, so the depth does not matter to this module - but a reader
+comparing a real key against this docstring should know where it comes from.
+
+The layout is worth knowing for one reason: there is no date partitioning. Keys are
 built from the request id, so selecting "the last six hours" means listing the
 prefix and filtering on each object's LastModified. That is why the bucket
 lifecycle expires this prefix - an unbounded prefix makes the listing, not the

@@ -25,7 +25,7 @@ The only workflow here that needs nothing to exist yet. The other three depend o
 
 | Step | What it checks |
 |------|----------------|
-| `scripts/verify.py` | 22 repo invariants (below) |
+| `scripts/verify.py` | 23 repo invariants (below) |
 | `yamllint -c .yamllint.yaml gitops/ kustomize/` | YAML style across every manifest |
 
 Installs `kustomize` so the overlay render check uses it; without it the check falls back to `kubectl kustomize` rather than skipping. Preferring the standalone binary and skipping otherwise is how this check came to skip in CI while the overlay was emitting a Deployment the API server rejected.
@@ -70,6 +70,7 @@ Every check guards a **silent** failure — one that would not announce itself a
 | the kubeflow overlay renders correctly | a kustomize patch whose target matches nothing is **silently ignored** - `kustomize build` succeeding proves only that the patched objects still exist, never that the result is still correct. Rendered against the **ArgoCD-equivalent** overlay (the inline `source.kustomize.patches` from the ApplicationSet appended), because the IRSA annotations live there and a bare `kustomize build` shows none of them |
 | training scikit-learn matches the serving runtime | the model is pickled by one scikit-learn and unpickled by another, across versions, which does not fail - it warns per estimator and may return different numbers. A silent divergence between the metrics promoted and the predictions served is the one failure this platform cannot afford |
 | no literal credentials in the rendered overlay | the KFP base ships `accesskey: minio` / `secretkey: minio123`; a Secret holding a literal, rather than a reference, is the finding |
+| the logger store is configured and agrees | payload logging silently doing nothing. `spec.predictor.logger` carries only `url` and `mode` to the agent - `storage`, `batchSize` and `batchInterval` are read from the cluster-wide `logger` config, so the CRD accepts them on an InferenceService and the injector ignores them. Without the ConfigMap patch the agent logs `Logger store not configured, cannot store batch` in a sidecar nobody tails, while the endpoint stays Ready and serves correctly. Checks that the patch exists, sets a `storage.path` and `format: parquet`, that `kserve.yaml` still ignores `/data/logger` so the chart cannot revert it, and that `logger.url` and the exporter's `PAYLOAD_LOGS` name the same prefix |
 | public ALBs declare who may reach them | `scheme: internet-facing` with no `inbound-cidrs`, WAF ACL or ALB auth. KServe Standard mode puts **no** authentication in front of the predictor, so that one annotation is the difference between a demo endpoint and an open fraud model - and an open one is both an oracle for mapping the decision boundary and a writable channel into `observations/`, which is the prefix the drift exporter reads. The diff that adds `internet-facing` looks like the line that makes the demo work |
 | no env var with both `value` and `valueFrom` | a strategic-merge patch MERGES a list entry rather than replacing it, so overriding a `valueFrom` var with a `value` produces an entry carrying both - which kustomize renders happily and the API server rejects outright |
 

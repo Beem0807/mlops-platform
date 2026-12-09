@@ -881,6 +881,93 @@ def check_public_ingress_is_bounded() -> None:
     )
 
 
+def check_logger_store_agrees() -> None:
+    """Payload logging is configured in TWO files that must agree.
+
+    `spec.predictor.logger.url` on the InferenceService gives the agent the
+    bucket and prefix. Whether a store exists at all, and in what format, comes
+    from the cluster-wide `logger` key of inferenceservice-config - because
+    agent_injector.go reads storagePath from ag.loggerConfig and never from the
+    isvc. So the two halves of one feature live in two Applications.
+
+    Three ways that breaks silently, all of which leave the InferenceService
+    Ready and predictions correct:
+
+      - the patch disappears, or `storage` is dropped from it: the agent logs
+        "Logger store not configured, cannot store batch" once per flush, in a
+        sidecar nobody tails, and observations/ stays empty
+      - the format stops being parquet: objects are written as .json and
+        payloads.py skips every one of them, because it filters on
+        `.endswith(".parquet")`
+      - the isvc's url moves to a different bucket or prefix: the exporter's
+        PAYLOAD_LOGS still points at the old one and reports no data
+
+    None of them is a sync failure, so none is visible anywhere except in a
+    drift panel that reads No data.
+    """
+    isvc = (ROOT / "gitops" / "fraud-detection" / "inference-service.yaml").read_text()
+    patch = ROOT / "gitops" / "kserve" / "kserve-logger-store.yaml"
+    exporter = (ROOT / "gitops" / "fraud-detection" / "drift-exporter.yaml").read_text()
+    problems: list[str] = []
+
+    if not patch.exists():
+        record(FAIL, "logger store is configured and agrees", f"{patch.name} is missing")
+        return
+    patch_text = patch.read_text()
+
+    def resolve(text: str, raw: str) -> str | None:
+        """Follow `{{ .values.name }}` back to its generator literal.
+
+        Both files hoist the URI into their generator block, so the value at
+        the point of use is a template reference. Comparing those references
+        textually would pass whenever both files happen to spell the same
+        name - which proves nothing about where either one points.
+        """
+        raw = raw.strip().strip("'\"")
+        reference = re.fullmatch(r"\{\{\s*\.values\.(\w+)\s*\}\}", raw)
+        if not reference:
+            return raw.rstrip("/")
+        literal = re.search(
+            rf"^\s+{reference.group(1)}:\s*(.+?)\s*$", text, re.M
+        )
+        if not literal:
+            return None
+        return literal.group(1).strip().strip("'\"").rstrip("/")
+
+    url = re.search(r"logger:\s*\n(?:\s*#.*\n|\s*mode:.*\n)*\s*url:\s*(.+?)\s*$", isvc, re.M)
+    if not url:
+        problems.append("no logger.url on the InferenceService")
+    if '"storage"' not in patch_text or '"path"' not in patch_text:
+        problems.append("the patch sets no logger storage.path, so no store is built")
+    if '"format": "parquet"' not in patch_text:
+        problems.append('the patch does not set format parquet, which payloads.py requires')
+    if "/data/logger" not in (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text():
+        problems.append("kserve.yaml does not ignore /data/logger, so the chart reverts the patch")
+
+    # The exporter reads the same prefix the agent writes to.
+    if url:
+        logged = resolve(isvc, url.group(1))
+        found = re.search(
+            r"name: PAYLOAD_LOGS\s*\n(?:\s*#.*\n)*\s*value:\s*(.+?)\s*$", exporter, re.M
+        )
+        if logged is None:
+            problems.append(f"logger.url {url.group(1)} resolves to no generator value")
+        elif not found:
+            problems.append("no PAYLOAD_LOGS on the drift exporter")
+        else:
+            read = resolve(exporter, found.group(1))
+            if read is None:
+                problems.append(f"PAYLOAD_LOGS {found.group(1)} resolves to no generator value")
+            elif read != logged:
+                problems.append(f"logger.url {logged} != PAYLOAD_LOGS {read}")
+
+    record(
+        FAIL if problems else PASS,
+        "logger store is configured and agrees",
+        "; ".join(problems),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -903,6 +990,7 @@ CHECKS = [
     check_digest_pins,
     check_kubeflow_render,
     check_public_ingress_is_bounded,
+    check_logger_store_agrees,
 ]
 
 

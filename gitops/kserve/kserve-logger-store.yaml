@@ -1,0 +1,148 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kserve-logger-store
+  namespace: argocd
+  annotations:
+    # Wave 3: after the kserve chart (wave 2) has created
+    # `inferenceservice-config`, and long before the InferenceService (wave 20)
+    # whose predictor pod reads the result at admission time.
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kserve
+spec:
+  # ── Why a second Application owns one ConfigMap key ─────────────────────────
+  #
+  # KServe's inference logger writes payload logs to S3 itself - no receiver
+  # service. But the blob store is configured CLUSTER-WIDE, in the `logger` key
+  # of `inferenceservice-config`, and NOT on the InferenceService. The agent
+  # builds a store only when `--log-store-path` is non-empty:
+  #
+  #   cmd/agent/main.go
+  #     if logStorePath != nil && *logStorePath != "" {
+  #         store, err = kfslogger.NewStoreForScheme(
+  #             logUrlParsed.Scheme, *logStorePath, marshaller, log)
+  #     }
+  #
+  # and that flag is set from the controller's config, never from the isvc:
+  #
+  #   pkg/webhook/admission/pod/agent_injector.go
+  #     storagePath := ""
+  #     if ag.loggerConfig.Store != nil {
+  #         if ag.loggerConfig.Store.Path != nil {
+  #             storagePath = *ag.loggerConfig.Store.Path
+  #         }
+  #     }
+  #
+  # `spec.predictor.logger` carries only `url` and `mode` to the agent - those
+  # two are passed as internal pod annotations, and pkg/constants/constants.go
+  # defines no others for the logger. So `logger.storage`, `logger.batchSize`
+  # and `logger.batchInterval` on an InferenceService are accepted by the CRD
+  # and silently ignored.
+  #
+  # Without this, the agent accepts batches and throws them away, once per
+  # flush, in the predictor's `agent` container and nowhere else:
+  #
+  #   {"severity":"ERROR","caller":"logger/dispatcher.go:55",
+  #    "message":"Logger store not configured, cannot store batch"}
+  #
+  # The InferenceService is Ready, predictions are correct, `observations/`
+  # stays empty, and the drift exporter reports no data with nothing to point
+  # at. This is the quietest failure in the platform.
+  #
+  # ── Why not the chart's values ──────────────────────────────────────────────
+  #
+  # `kserve-resources` hardcodes the whole `logger` JSON in
+  # files/common/configmap-patch.yaml and exposes only `agent.image` and
+  # `agent.tag`. There is no value for the store.
+  #
+  # The alternative was `inferenceServiceConfig.enabled: false` plus a vendored
+  # copy of the entire ConfigMap - ~800 lines of upstream defaults for every
+  # other component, which would have to be re-merged on each version bump to
+  # change one key. Patching one key is the smaller, more reviewable debt.
+  #
+  # ── Why this does not fight the chart ───────────────────────────────────────
+  #
+  # gitops/kserve/kserve.yaml declares `ignoreDifferences` on /data/logger with
+  # RespectIgnoreDifferences=true, which keeps that path out of the manifest
+  # the kserve Application applies - so it stops asserting a value here, rather
+  # than merely not reporting the difference. A ConfigMap's `data` is a map of
+  # scalars with granular merge semantics under server-side apply, so field
+  # ownership is per key: this Application owns `logger`, the chart owns the
+  # rest, and neither reverts the other.
+  #
+  # The pairing is the invariant, so scripts/verify.py enforces it: this file's
+  # bucket and prefix must match the InferenceService's `logger.url`, and the
+  # format must stay parquet.
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'mlops-kserve-logger-store-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kserve
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-kserve-logger-store
+          values: |
+            resources:
+              - apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: inferenceservice-config
+                  namespace: mlops-system
+                data:
+                  # The complete `logger` value, not a fragment: `data` merges
+                  # per KEY, and this key's value is one opaque JSON string. The
+                  # five fields above `storage` are the chart's own render at
+                  # chart v0.21.0, reproduced verbatim -
+                  #
+                  #   helm template kserve oci://ghcr.io/kserve/charts/kserve-resources \
+                  #     --version v0.21.0 --namespace mlops-system
+                  #
+                  # Re-run that on a version bump and diff this block. Dropping
+                  # `image` would leave the injector building an agent container
+                  # with no image; dropping the resource fields would unset the
+                  # agent's requests and limits.
+                  logger: |-
+                    {
+                        "image" : "kserve/agent:v0.21.0",
+                        "memoryRequest": "100Mi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "100m",
+                        "cpuLimit": "1",
+                        "defaultUrl": "http://default-broker",
+                        "storage": {
+                            "path": "payloads",
+                            "parameters": { "format": "parquet" }
+                        },
+                        "batchSize": 100,
+                        "batchInterval": "60s"
+                    }
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          # Required, not preference. Client-side apply would write a
+          # last-applied annotation describing a ConfigMap with ONE key, and
+          # the next kserve sync would prune every other key in it. Server-side
+          # apply tracks ownership per field instead.
+          - ServerSideApply=true

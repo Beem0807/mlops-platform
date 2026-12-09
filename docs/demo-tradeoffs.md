@@ -258,15 +258,37 @@ logger, which marshals batches to Parquet and uploads them to
 service: `pkg/logger/store.go` in KServe v0.21 supports `s3`, so one was not
 needed.
 
+**It is configured in two files, and only one of them is obvious.** The
+InferenceService's `spec.predictor.logger` supplies the url and the mode. It
+does *not* supply the store — `agent_injector.go` reads `storagePath` from the
+controller's `ag.loggerConfig`, so `logger.storage`, `logger.batchSize` and
+`logger.batchInterval` on an InferenceService are accepted by the CRD and
+ignored. Those live in the cluster-wide `logger` key of
+`inferenceservice-config`, patched by
+`gitops/kserve/kserve-logger-store.yaml`, and the chart offers no value for
+them.
+
+This was not a theoretical gap. `batchSize: 100` and `batchInterval: 60s` sat
+on the InferenceService doing nothing while the agent discarded every batch:
+
+```
+{"severity":"ERROR","caller":"logger/dispatcher.go:55",
+ "message":"Logger store not configured, cannot store batch"}
+```
+
+The endpoint was Ready, the predictions were correct, `observations/` was empty
+and the drift panels read `No data`. `scripts/verify.py` now fails the build if
+the two files stop agreeing, because nothing else notices.
+
 **What this costs you.** The logger is not in the request path. It batches —
-`batchSize: 100`, `batchInterval: 60s` — so an upload failure, or a pod killed
-between batches, loses observations silently. The prediction still succeeds,
+`batchSize: 100`, `batchInterval: 60s`, now set where they take effect — so an
+upload failure, or a pod killed between batches, loses observations silently. The prediction still succeeds,
 which is the right trade for a serving path, but it means drift analysis works
 on an incomplete sample and narrows its window rather than erroring.
 
 Two further consequences worth naming:
 
-- **The keys carry no date.** They are `<prefix>/<ns>/<isvc>/<component>/<id>-<type>.parquet`,
+- **The keys carry no date.** They are `<prefix>/<ns>/<isvc>/<component>/payloads/<id>-<type>.parquet`,
   so selecting "the last six hours" means listing the prefix and filtering on
   `LastModified`. The listing cost grows with object count, which is why the
   bucket lifecycle expires this prefix at 30 days.

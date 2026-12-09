@@ -58,6 +58,17 @@ spec:
           # number. See docs/model-promotion.md.
           monitoringVersion: '@sha256:485bddb663eaf6bf369966c667dbd7312fcf36ee7bbd7772b301216bb2a57450'
           referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/2/training-data.parquet'
+
+          # ── Where production traffic is read from ────────────────────────
+          #
+          # The other half of the pair described in
+          # gitops/fraud-detection/inference-service.yaml, which hoists the
+          # same literal as observationsUri and is where KServe's agent WRITES
+          # these objects. Nothing connects the two but this value, so
+          # scripts/verify.py resolves both and fails if they diverge: a
+          # mismatch leaves serving healthy, the agent uploading, and every
+          # drift panel reading No data.
+          observationsUri: 's3://nabeem-fraud-detection-artifacts/observations'
   template:
     metadata:
       name: 'mlops-drift-exporter-{{.nameNormalized}}'
@@ -171,7 +182,8 @@ spec:
                             # these objects are CloudEvent records with the
                             # inference body base64-encoded, not feature tables.
                             - name: PAYLOAD_LOGS
-                              value: s3://nabeem-fraud-detection-artifacts/observations
+                              # From .values.observationsUri, at the top.
+                              value: '{{ .values.observationsUri }}'
 
                             # Six hours of traffic per comparison. Long enough
                             # to clear the 200-row minimum at demo volume,

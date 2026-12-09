@@ -125,6 +125,24 @@ spec:
                     operator: Equal
                     value: workload
                     effect: NoSchedule
+      # ── One key of inferenceservice-config belongs to another Application ──
+      #
+      # The `logger` key configures KServe's payload-log blob store, and the
+      # chart hardcodes it with no `storage` field and no values hook. It is
+      # owned instead by gitops/kserve/kserve-logger-store.yaml, which explains
+      # at length why the store cannot be configured on the InferenceService.
+      #
+      # Ignoring the path is not enough on its own, which is why
+      # RespectIgnoreDifferences is set below: without it a sync triggered for
+      # any other reason still SENDS the chart's `logger` value and reverts the
+      # patch, so payload logging would break at an unrelated commit.
+      ignoreDifferences:
+        - group: ""
+          kind: ConfigMap
+          name: inferenceservice-config
+          namespace: mlops-system
+          jsonPointers:
+            - /data/logger
       destination:
         server: '{{.server}}'
         namespace: mlops-system
@@ -133,4 +151,5 @@ spec:
           prune: true
           selfHeal: true
         syncOptions:
+          - RespectIgnoreDifferences=true
           - ServerSideApply=true
