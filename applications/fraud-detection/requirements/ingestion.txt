@@ -14,3 +14,31 @@ boto3==1.44.2
 # pulls in cryptography, which is what provides RS256.
 PyJWT[crypto]==2.15.1
 requests==2.34.2
+
+# Reading the .dvc pointer, which is YAML:
+#
+#   worker.py:203
+#     pointer = yaml.safe_load((repo / POINTER_PATH).read_text())
+#
+# Easy to assume this arrives with dvc, and it does not. dvc depends on PyYAML
+# but lives in its OWN virtualenv at /opt/dvc - see docker/ingestion.Dockerfile
+# and requirements/dvc.txt for why it has to - so nothing it brings is
+# importable from the application environment. The worker shells out to the dvc
+# CLI and never imports it.
+#
+# Nor does the test suite notice: requirements/test.txt installs PyYAML for the
+# tests' own use, so test_worker.py exercises this line successfully while the
+# image cannot import the module at all. It surfaces only when a real Job runs:
+#
+#   File "/app/src/ingestion/worker.py", line 53, in <module>
+#     import yaml
+#   ModuleNotFoundError: No module named 'yaml'
+#
+# scripts/verify.py now checks every image's third-party imports against its
+# requirements, because a green test suite proved nothing about this.
+#
+# Matched to requirements/test.txt rather than taken as the latest (6.0.4), so
+# the suite parses pointers with the same library the worker will. Harmless for
+# a pure parser, and the habit is not: training and serving disagreeing on a
+# scikit-learn version is finding 3b in docs/compatibility.md.
+PyYAML==6.0.3

@@ -19,6 +19,7 @@ cannot see any of them.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import pathlib
@@ -1060,6 +1061,119 @@ def check_service_accounts_exist() -> None:
     )
 
 
+# A distribution does not have to be named after the module it provides, and
+# some modules arrive as a hard dependency of something else. Both are listed
+# here explicitly rather than resolved by installing anything: verify.py exists
+# to answer in seconds, and `pip install -r monitoring.txt` is 400 MB.
+#
+# Transitive entries are the interesting ones. They say "this module is
+# available because X guarantees it", which is a claim worth seeing in a diff:
+# if sklearn ever stops depending on joblib, this line is where that breaks.
+PROVIDES: dict[str, tuple[str, ...]] = {
+    "boto3": ("boto3", "botocore", "s3transfer"),
+    "evidently": ("evidently",),
+    "fsspec": ("fsspec",),
+    "joblib": ("joblib",),
+    "mlflow": ("mlflow",),
+    "numpy": ("numpy",),
+    "pandas": ("pandas",),
+    "prometheus-client": ("prometheus_client",),
+    "pyarrow": ("pyarrow",),
+    "pyjwt": ("jwt",),
+    "pyyaml": ("yaml",),
+    "requests": ("requests",),
+    "s3fs": ("s3fs", "fsspec"),
+    "scikit-learn": ("sklearn", "joblib"),
+}
+
+
+def _requirement_names(path: Path, seen: set[Path] | None = None) -> set[str]:
+    """Distribution names from a requirements file, following `-r` includes."""
+    seen = seen if seen is not None else set()
+    if path in seen or not path.exists():
+        return set()
+    seen.add(path)
+    names: set[str] = set()
+    for line in path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("-r"):
+            names |= _requirement_names(path.parent / line[2:].strip(), seen)
+            continue
+        # name[extra]==version  ->  name
+        names.add(re.split(r"[\[<>=!~;]", line, 1)[0].strip().lower())
+    return names
+
+
+def check_image_imports_are_installed() -> None:
+    """Every module an image imports is provided by that image's requirements.
+
+    The test suite cannot see this. requirements/test.txt installs one
+    environment for all three images plus the tests' own needs, so a module
+    missing from a single image is importable throughout the suite. The worker
+    was tested green against a `yaml` import its image could not satisfy:
+
+      File "/app/src/ingestion/worker.py", line 53, in <module>
+        import yaml
+      ModuleNotFoundError: No module named 'yaml'
+
+    and it surfaced on the first real ingestion Job, as a crash-looped Job with
+    a traceback in a pod nobody was tailing. PyYAML was easy to assume came
+    with dvc - dvc does depend on it, and dvc lives in its own virtualenv at
+    /opt/dvc, so nothing it installs is importable by the application.
+
+    Which packages each image carries comes from its Dockerfile's COPY lines,
+    not from a list here, so an image that starts copying a new package is
+    checked against the imports that package actually has.
+    """
+    src = APP / "src"
+    local = {path.name for path in src.iterdir() if path.is_dir()}
+    stdlib = set(sys.stdlib_module_names)
+    problems: list[str] = []
+    checked = 0
+
+    for image in ("pipeline", "ingestion", "monitoring"):
+        dockerfile = APP / "docker" / f"{image}.Dockerfile"
+        requirements = APP / "requirements" / f"{image}.txt"
+        if not dockerfile.exists() or not requirements.exists():
+            problems.append(f"{image}: no Dockerfile or requirements file")
+            continue
+
+        available: set[str] = set()
+        for distribution in _requirement_names(requirements):
+            available.update(PROVIDES.get(distribution, (distribution.replace("-", "_"),)))
+
+        packages = re.findall(r"^COPY\s+src/(\w+)/", dockerfile.read_text(), re.M)
+        for package in packages:
+            for module in sorted((src / package).rglob("*.py")):
+                try:
+                    tree = ast.parse(module.read_text())
+                except SyntaxError as error:
+                    problems.append(f"{module.relative_to(ROOT)}: {error}")
+                    continue
+                imported: set[str] = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imported.update(alias.name.split(".")[0] for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                        imported.add(node.module.split(".")[0])
+                checked += 1
+                for name in sorted(imported):
+                    if name in stdlib or name in local or name in available:
+                        continue
+                    problems.append(
+                        f"{image}: {module.relative_to(ROOT)} imports {name}, "
+                        f"not provided by requirements/{image}.txt"
+                    )
+
+    record(
+        FAIL if problems else PASS,
+        f"image imports are installed ({checked} modules)",
+        "; ".join(problems),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -1075,6 +1189,7 @@ CHECKS = [
     check_pipeline_modules_exist,
     check_pipeline_flags_accepted,
     check_dockerfile_copies_exist,
+    check_image_imports_are_installed,
     check_markdown_links,
     check_readme_test_counts,
     check_readme_sync_waves,
@@ -1085,6 +1200,40 @@ CHECKS = [
     check_logger_store_agrees,
     check_service_accounts_exist,
 ]
+
+
+def check_ci_doc_check_count() -> None:
+    """.github/CI.md states how many checks this file runs.
+
+    A number in prose about a list in code, which is the shape that always
+    drifts: it went 21 -> 22 -> 23 -> 24 in a single afternoon, wrong at three
+    of those four points, because adding a check and updating a sentence are
+    separate acts of memory.
+
+    Deliberately not comparing against the table of invariants below it in that
+    file. Some rows group two checks - markdown links and README counts share
+    one - and some describe properties of a single check rather than checks,
+    like the two kubeflow render assertions. The honest count is of functions
+    in CHECKS, and the header now says "checks" rather than implying a row each.
+    """
+    doc = ROOT / ".github" / "CI.md"
+    if not doc.exists():
+        record(SKIP, "CI.md states the right check count", "CI.md is missing")
+        return
+    stated = re.search(r"`scripts/verify\.py`\s*\|\s*(\d+)\s+checks", doc.read_text())
+    if not stated:
+        record(FAIL, "CI.md states the right check count",
+               "no '`scripts/verify.py` | N checks' cell to compare against")
+        return
+    actual = len(CHECKS)
+    record(
+        PASS if int(stated.group(1)) == actual else FAIL,
+        "CI.md states the right check count",
+        "" if int(stated.group(1)) == actual
+        else f"CI.md says {stated.group(1)}, CHECKS has {actual}",
+    )
+
+CHECKS.append(check_ci_doc_check_count)
 
 
 def main() -> int:
