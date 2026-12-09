@@ -401,6 +401,35 @@ spec:
                     # `.endswith(".parquet")`, so json writes objects the
                     # consumer skips in silence.
                     #
+                    # `key` is required by the VALIDATOR and ignored by the
+                    # controller, which is an odd pair worth stating. The
+                    # webhook rejects the whole InferenceService unless all
+                    # three sub-fields are present:
+                    #
+                    #   pkg/apis/serving/v1beta1/component.go
+                    #     if logger.Storage.Path == nil ||
+                    #        logger.Storage.Parameters == nil ||
+                    #        logger.Storage.StorageKey == nil {
+                    #         return errors.New(InvalidLoggerStorageConfigError)
+                    #     }
+                    #
+                    #   admission webhook
+                    #   "inferenceservice.kserve-webhook-server.validator"
+                    #   denied the request: invalid logger storage configuration
+                    #
+                    # which names none of the three. Meanwhile the injector
+                    # only ever DEFAULTS StorageKey - to this exact value,
+                    # constants.LoggerDefaultStorageKey - and never reads it
+                    # again. So `credentials` is not a credential reference
+                    # this platform uses; it is the value the controller would
+                    # have filled in, written out to satisfy a validator that
+                    # rejects what the controller considers optional.
+                    #
+                    # It names a key inside storageSpecSecretName for
+                    # deployments that authenticate the log store with a
+                    # Secret. This one uses IRSA on the predictor's
+                    # ServiceAccount, so no Secret is involved.
+                    #
                     # Batching matters for a different reason: without it every
                     # inference is one S3 PUT. 100 records or 60 seconds,
                     # whichever comes first.
@@ -412,6 +441,7 @@ spec:
                         path: payloads
                         parameters:
                           format: parquet
+                        key: credentials
                       batchSize: 100
                       batchInterval: 60s
 

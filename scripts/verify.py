@@ -948,6 +948,22 @@ def check_logger_store_agrees() -> None:
     if not re.search(r"^\s+format:\s*parquet\s*$", body, re.M):
         problems.append("logger.storage.parameters.format is not parquet, which "
                         "payloads.py requires")
+    # The validating webhook demands all three sub-fields whenever `storage` is
+    # present, and names none of them when it refuses:
+    #
+    #   admission webhook "inferenceservice.kserve-webhook-server.validator"
+    #   denied the request: invalid logger storage configuration
+    #
+    # `key` is the one easily left out, because the injector only ever defaults
+    # it and never reads it - so it is required by the validator and ignored by
+    # the controller. ArgoCD retries five times and gives up.
+    if not re.search(r"^\s+key:\s*\S+", body, re.M):
+        problems.append("logger.storage has no `key`; the validating webhook "
+                        "rejects the InferenceService without it")
+    mode = re.search(r"^\s+mode:\s*(\S+)", body, re.M)
+    if not mode or mode.group(1) not in ("all", "request", "response"):
+        problems.append(f"logger.mode is {mode.group(1) if mode else 'absent'}, "
+                        "not one of all/request/response")
 
     url = re.search(r"^\s+url:\s*(.+?)\s*$", body, re.M)
     if not url:

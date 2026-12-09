@@ -661,6 +661,7 @@ logger:
     path: payloads
     parameters:
       format: parquet
+    key: credentials     # required by the validator, ignored by the controller
   batchSize: 100
   batchInterval: 60s
 ```
@@ -668,9 +669,32 @@ logger:
 `format` is load-bearing: the default is `json`, and `payloads.py` filters on
 `.endswith(".parquet")`, so the wrong format writes objects the consumer skips
 without complaint. `path` only has to be non-empty — its value becomes an extra
-key segment. Both fields are in the v0.21.0 CRD schema
-(`logger.storage: {path, parameters, key, serviceAccountName}`), so neither is
+key segment. All of these are in the v0.21.0 CRD schema
+(`logger.storage: {path, parameters, key, serviceAccountName}`), so none is
 pruned on apply.
+
+**`key` is required by the webhook and unused by the controller.** Supplying
+`storage` without all three sub-fields fails the sync, not the pod:
+
+```go
+// pkg/apis/serving/v1beta1/component.go — validateLogger
+if logger.Storage.Path == nil || logger.Storage.Parameters == nil || logger.Storage.StorageKey == nil {
+    return errors.New(InvalidLoggerStorageConfigError)
+}
+```
+
+```
+admission webhook "inferenceservice.kserve-webhook-server.validator"
+denied the request: invalid logger storage configuration (retried 5 times)
+```
+
+The message names none of the three fields, and `key` is the one most easily
+missed — because the injector only ever *defaults* `StorageKey`, to
+`constants.LoggerDefaultStorageKey` = `"credentials"`, and never reads it
+again. So it is mandatory at admission and inert at runtime. `credentials`
+names a key inside `storageSpecSecretName` for deployments that authenticate
+the log store with a Secret; this platform uses IRSA on the predictor's
+ServiceAccount, so no Secret is involved and the value only has to be present.
 
 Two details that shape the consumer, both read out of the source rather than
 assumed:Two details that shape the consumer, both read out of the source rather than
