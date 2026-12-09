@@ -83,6 +83,34 @@ class TestDecodeV1:
         b = load_logs([kserve_log_parquet([{"instances": reversed_rows}])], list(FEATURES))
         assert a.equals(b)
 
+    def test_nested_dict_instances_decode(self, kserve_log_parquet):
+        """[[{...}, {...}]] - the shape the sklearn runtime actually requires.
+
+        kserve's get_predict_input calls pd.DataFrame(instance) per element of
+        `instances`. A flat [{...}] makes that a dict of scalars and pandas
+        refuses - "If using all scalar values, you must pass an index" - so the
+        wire format is nested, and the payload logger records what was sent.
+
+        Decoded BEFORE the positional branch: an element here is a list, and
+        would otherwise be read as a row of floats and fail the width check
+        with a width of 1 rather than 29.
+        """
+        marker = 555.25
+        rows = [dict(zip(FEATURES, row)) for row in instances(3)]
+        for row in rows:
+            row["Amount"] = marker
+        path = kserve_log_parquet([{"instances": [rows]}])
+        frame = load_logs([path], list(FEATURES))
+        assert len(frame) == 3
+        assert frame["Amount"].tolist() == [marker] * 3
+        assert (frame["V1"] != marker).all()
+
+    def test_nested_instances_may_hold_several_groups(self, kserve_log_parquet):
+        """A batched client may send more than one group per request."""
+        rows = [dict(zip(FEATURES, row)) for row in instances(4)]
+        path = kserve_log_parquet([{"instances": [rows[:2], rows[2:]]}])
+        assert len(load_logs([path], list(FEATURES))) == 4
+
     def test_extra_keys_are_ignored(self, kserve_log_parquet):
         """Matches the model's remainder="drop": unknown fields are dropped."""
         rows = [dict(zip(FEATURES, row)) for row in instances(2)]

@@ -83,6 +83,30 @@ def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
     # KServe v1 protocol, which is what the sklearn runtime serves.
     instances = body.get("instances")
     if isinstance(instances, list) and instances:
+        # NESTED list of row dicts: [[{...}, {...}]]
+        #
+        # This is the shape the sklearn runtime actually requires, so it is the
+        # shape the logger records. kserve's get_predict_input calls
+        # pd.DataFrame(instance) on each element of `instances`; a flat
+        # [{...}] makes that a dict of scalars and pandas refuses with "If
+        # using all scalar values, you must pass an index". One level of
+        # nesting is pandas' records orientation and works.
+        #
+        # Checked before the flat-list branch below, because an element here
+        # IS a list - it would otherwise be mistaken for a row of floats and
+        # fail the width check with a width of 1 or 2 instead of 29.
+        if all(
+            isinstance(group, list) and group and all(isinstance(r, dict) for r in group)
+            for group in instances
+        ):
+            rows: list[list[float]] = []
+            for group in instances:
+                for row in group:
+                    if not set(features).issubset(row):
+                        return []
+                    rows.append([row[name] for name in features])
+            return rows
+
         if all(isinstance(row, list) for row in instances):
             return instances
         # A list of dicts is the shape the served model actually requires: its

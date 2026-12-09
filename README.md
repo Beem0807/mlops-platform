@@ -230,7 +230,7 @@ tests/                          pytest suite - 346 tests, no network, no AWS
   test_events.py                the SQS trust boundary (26)
   test_publish_model.py         registry version -> servable prefix (28)
   test_preprocessing.py         validation gate + preprocessing (27)
-  test_payloads.py              KServe payload-log decode (25)
+  test_payloads.py              KServe payload-log decode (27)
   test_github_auth.py           App JWT, verified cryptographically (19)
   test_schema.py                the dataset contract (19)
   test_drift.py                 drift detection (17)

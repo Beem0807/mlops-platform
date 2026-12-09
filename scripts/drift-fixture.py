@@ -127,6 +127,21 @@ def post_predictions(frame: pd.DataFrame, url: str, batch: int, timeout: int) ->
         {name: float(value) for name, value in record.items()}
         for record in frame[FEATURES].to_dict(orient="records")
     ]
+    # NESTED, and the nesting is load-bearing. kserve's get_predict_input
+    # builds the DataFrame with
+    #
+    #     pd.DataFrame(instance, columns=None)
+    #
+    # for each element of `instances`. Given a flat list of row dicts, each
+    # element is a dict of SCALARS, and pandas refuses:
+    #
+    #     {"error": "If using all scalar values, you must pass an index"}
+    #
+    # One level of nesting makes each element a LIST of row dicts, which is
+    # pandas' records orientation and needs no index. Verified against
+    # kserve/utils/utils.py: [{...}] fails, [[{...}]] and [[{...},{...}]] work.
+    #
+    # Chunking therefore nests too - see the request body below.
     sent = 0
     failed = 0
     for start in range(0, len(rows), batch):
@@ -134,7 +149,8 @@ def post_predictions(frame: pd.DataFrame, url: str, batch: int, timeout: int) ->
         try:
             response = requests.post(
                 url,
-                json={"instances": chunk},
+                # [[row, row, ...]] - one element, holding the chunk
+                json={"instances": [chunk]},
                 headers={"Content-Type": "application/json"},
                 timeout=timeout,
             )
