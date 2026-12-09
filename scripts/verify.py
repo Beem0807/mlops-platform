@@ -1248,6 +1248,77 @@ def check_embedded_json_parses() -> None:
     )
 
 
+# Tools that write scratch files, and the env var that moves each one. A pod
+# with readOnlyRootFilesystem needs every one of these inside its volume.
+#
+# DVC_SITE_CACHE_DIR is the member that is easy to miss and the reason this
+# check exists: dvc/dirs.py falls back to a HARDCODED `/var/tmp/dvc` and never
+# consults TMPDIR, HOME or XDG_CACHE_HOME, so setting those three looks
+# complete and is not.
+SCRATCH_ENV = ("TMPDIR", "HOME", "XDG_CACHE_HOME", "DVC_SITE_CACHE_DIR")
+
+
+def check_scratch_paths_are_writable() -> None:
+    """Every scratch directory is inside a mounted volume, not on the root fs.
+
+    The ingestion worker runs with readOnlyRootFilesystem, so anything writing
+    outside its volume fails - and fails LATE. The SQS message is parsed, the
+    App token is minted, the batch is downloaded and validated, and only then
+    does the first write happen:
+
+      RuntimeError: dvc add ... failed (255): ERROR: unexpected error -
+      [Errno 30] Read-only file system: '/var/tmp/dvc'
+
+    Everything before that point looks like a working ingestion, which is why
+    three env redirections were in place and the fourth was not noticed.
+
+    Checks that each var in SCRATCH_ENV is set and points under one of the
+    pod's own volumeMounts, so adding a tool with its own cache var fails here
+    rather than on the next real upload.
+    """
+    import yaml as _yaml
+
+    path = ROOT / "gitops" / "keda" / "ingestion-scaledjob.yaml"
+    if not path.exists():
+        record(SKIP, "scratch paths are writable", f"{path.name} is missing")
+        return
+
+    doc = yaml_load(path)
+    values = _yaml.safe_load(
+        re.sub(r"\{\{.*?\}\}", "PLACEHOLDER",
+               doc["spec"]["template"]["spec"]["source"]["helm"]["values"])
+    )
+    job = None
+    for resource in values.get("resources", []):
+        if isinstance(resource, dict) and resource.get("kind") == "ScaledJob":
+            job = resource["spec"]["jobTargetRef"]["template"]["spec"]
+    if job is None:
+        record(FAIL, "scratch paths are writable", "no ScaledJob pod template found")
+        return
+
+    container = job["containers"][0]
+    mounts = [m["mountPath"].rstrip("/") for m in container.get("volumeMounts", [])]
+    env = {e["name"]: e.get("value") for e in container.get("env", []) if "value" in e}
+
+    problems: list[str] = []
+    if not mounts:
+        problems.append("the worker has no volumeMounts, so nothing is writable")
+    for name in SCRATCH_ENV:
+        value = env.get(name)
+        if value is None:
+            problems.append(f"{name} is not set")
+        elif not any(value == m or value.startswith(m + "/") for m in mounts):
+            problems.append(
+                f"{name}={value} is not under a mounted volume ({', '.join(mounts)})"
+            )
+
+    record(
+        FAIL if problems else PASS,
+        f"scratch paths are writable ({len(SCRATCH_ENV)} vars)",
+        "; ".join(problems),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -1265,6 +1336,7 @@ CHECKS = [
     check_dockerfile_copies_exist,
     check_image_imports_are_installed,
     check_embedded_json_parses,
+    check_scratch_paths_are_writable,
     check_markdown_links,
     check_readme_test_counts,
     check_readme_sync_waves,

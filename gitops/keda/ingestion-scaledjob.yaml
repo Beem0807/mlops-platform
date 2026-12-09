@@ -246,6 +246,41 @@ spec:
                               - name: XDG_CACHE_HOME
                                 value: /work/.cache
 
+                              # DVC's SITE cache, which is none of the three
+                              # above and is why they were not enough.
+                              #
+                              # dvc/dirs.py at 3.67.1 computes it like this:
+                              #
+                              #   def site_cache_dir(config_site_cache_dir=None):
+                              #       if dvc_site_cache_dir := os.getenv(
+                              #               env.DVC_SITE_CACHE_DIR):
+                              #           return dvc_site_cache_dir
+                              #       ...
+                              #       return f"/var/tmp/{APPNAME}"
+                              #
+                              # The fallback is a HARDCODED `/var/tmp/dvc` - it
+                              # does not consult TMPDIR, HOME or
+                              # XDG_CACHE_HOME, so redirecting those three left
+                              # it writing outside the volume. With
+                              # readOnlyRootFilesystem the first `dvc add`
+                              # fails:
+                              #
+                              #   ERROR: unexpected error -
+                              #   [Errno 30] Read-only file system: '/var/tmp/dvc'
+                              #
+                              # and it fails LATE: the message is parsed, the
+                              # token is minted, the batch is downloaded and
+                              # validated, and only then does the first write
+                              # happen. Everything before it looks like a
+                              # working ingestion.
+                              #
+                              # Set here rather than in the Dockerfile because
+                              # /work is this Job's volume - an image carrying
+                              # this ENV would point at a path that does not
+                              # exist when run any other way.
+                              - name: DVC_SITE_CACHE_DIR
+                                value: /work/.dvc-site
+
                               # Write access to push the dataset pointer
                               # commit, as GitHub App credentials rather than a
                               # token. github_auth.py signs a JWT with the key
