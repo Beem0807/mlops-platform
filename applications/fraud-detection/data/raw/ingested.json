@@ -1,0 +1,13 @@
+[
+  {
+    "batch_id": "raw/batch-002.csv@bf8d3cf37c632a9711d2f7e7bf003f90",
+    "source": "s3://nabeem-fraud-detection-datasets/raw/batch-002.csv",
+    "etag": "bf8d3cf37c632a9711d2f7e7bf003f90",
+    "bytes": 531546,
+    "rows": 1000,
+    "positives": 37,
+    "fraud_rate": 0.037,
+    "md5": "bf8d3cf37c632a9711d2f7e7bf003f90",
+    "ingested_at": "2026-12-09T20:38:47+00:00"
+  }
+]

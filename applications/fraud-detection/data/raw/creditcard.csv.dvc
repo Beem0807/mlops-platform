@@ -5,8 +5,8 @@ deps:
   path: https://release.nabeem.com/datasets/creditcard/v1/creditcard.csv
   checksum: '"1ddae438c4878202889b3b5ef90d3a7d-18"'
 outs:
-- md5: e90efcb83d69faf99fcab8b0255024de
-  size: 150828752
+- md5: bf8d3cf37c632a9711d2f7e7bf003f90
+  size: 531546
   hash: md5
   path: creditcard.csv
 md5: 2f8adb8ba2c26eb72a3d527cd8d14e83
