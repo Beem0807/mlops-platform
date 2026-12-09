@@ -52,7 +52,7 @@ spec:
           # models/<model>/<version>/ - a version-keyed prefix, not MLflow's
           # generated models/m-<uuid>/ path, so a reviewer can see which version
           # is being promoted.
-          modelUri: 's3://nabeem-fraud-detection-artifacts/models/fraud-detection/1'
+          modelUri: 's3://nabeem-fraud-detection-artifacts/models/fraud-detection/2'
   template:
     metadata:
       name: 'mlops-fraud-detection-isvc-{{.nameNormalized}}'

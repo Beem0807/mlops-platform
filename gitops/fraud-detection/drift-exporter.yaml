@@ -57,7 +57,7 @@ spec:
           # comparison against the wrong baseline still yields a plausible
           # number. See docs/model-promotion.md.
           monitoringVersion: '@sha256:e672af186edf53497138f61cefebc4eb8b755287013c8dcbbef140be54262fb6'
-          referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/1/training-data.parquet'
+          referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/2/training-data.parquet'
   template:
     metadata:
       name: 'mlops-drift-exporter-{{.nameNormalized}}'
