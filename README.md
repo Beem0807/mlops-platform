@@ -220,7 +220,7 @@ pipelines/
                                 runnable from its UI in one click. The compiled
                                 YAML is a build artifact and is gitignored
 
-tests/                          pytest suite - 396 tests, no network, no AWS
+tests/                          pytest suite - 398 tests, no network, no AWS
   conftest.py                   sys.path = the images' PYTHONPATH, so a test
                                 imports exactly what a container imports
   test_events.py                the SQS trust boundary (26)
@@ -234,7 +234,7 @@ tests/                          pytest suite - 396 tests, no network, no AWS
   test_fetch.py                 fetch by content hash, via moto (16)
   test_training.py              the generalisation gap is measured (28)
   test_pin_images.py            digest pinning + image-input drift (24)
-  test_submit_run.py            commit resolution at the repo boundary (15)
+  test_submit_run.py            commit resolution at the repo boundary (17)
   test_image_source_sha.py      image provenance read from the image (25)
   test_workflows.py             triggers, identity vs inputs, gates (57)
   test_upload_pipeline.py       DAG registered as a commit/digest pair (19)

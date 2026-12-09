@@ -155,9 +155,64 @@ class TestDirtyTreeWarning:
 
 class TestDatasetMd5:
     def test_reads_the_committed_pointer(self):
+        """Reads `outs[0].md5` out of the real pointer, whatever it currently is.
+
+        This used to assert a literal hash, and that was wrong in a way worth
+        recording: the pointer's md5 changes every time a batch is ingested -
+        which is the system working. The ingestion worker committed a new
+        dataset version and this test failed, reporting a successful
+        end-to-end run as a defect.
+
+        A test that breaks on correct operation trains people to ignore it. So
+        the hash is read rather than hardcoded, and the properties that
+        actually matter are pinned below against fixtures.
+        """
+        import yaml
+
         module = load()
         pointer = ROOT / "applications/fraud-detection/data/raw/creditcard.csv.dvc"
-        assert module.dataset_md5(pointer) == "e90efcb83d69faf99fcab8b0255024de"
+        expected = yaml.safe_load(pointer.read_text())["outs"][0]["md5"]
+        assert module.dataset_md5(pointer) == expected
+
+    def test_prefers_outs_over_the_pointer_s_own_md5(self, tmp_path):
+        """The trap a hardcoded hash hid.
+
+        A `.dvc` file carries TWO md5 fields: the content hash of the dataset
+        under `outs`, and the pointer file's own hash at the top level. They
+        are different values and only the first identifies the data. Returning
+        the wrong one yields a plausible-looking hash that matches nothing in
+        the DVC remote, and the fetch step fails much later with a cache miss.
+        """
+        pointer = tmp_path / "creditcard.csv.dvc"
+        pointer.write_text(
+            "frozen: true\n"
+            "deps:\n"
+            "- path: https://example.invalid/creditcard.csv\n"
+            "  checksum: '\"deadbeef-18\"'\n"
+            "outs:\n"
+            "- md5: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+            "  size: 531546\n"
+            "  path: creditcard.csv\n"
+            "md5: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+        )
+        assert load().dataset_md5(pointer) == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    def test_ignores_the_deps_checksum(self, tmp_path):
+        """`deps` carries the SOURCE's checksum - an S3 ETag, not a DVC hash.
+
+        In the committed pointer it is a multipart ETag ending `-18`, which is
+        not an md5 of anything and would never be found in the remote.
+        """
+        pointer = tmp_path / "creditcard.csv.dvc"
+        pointer.write_text(
+            "deps:\n"
+            "- path: https://example.invalid/creditcard.csv\n"
+            "  checksum: '\"1ddae438c4878202889b3b5ef90d3a7d-18\"'\n"
+            "outs:\n"
+            "- md5: cccccccccccccccccccccccccccccccc\n"
+            "  path: creditcard.csv\n"
+        )
+        assert load().dataset_md5(pointer) == "cccccccccccccccccccccccccccccccc"
 
     def test_refuses_a_pointer_with_no_outs(self, tmp_path):
         bad = tmp_path / "bad.dvc"
