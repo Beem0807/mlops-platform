@@ -37,7 +37,7 @@ spec:
           # Rewritten by scripts/pin-images.py to '@sha256:...' after the first
           # build. ':0.1.0' is the pre-build placeholder and will not pull -
           # `pin-images.py --check` reports it as unpinned.
-          ingestionVersion: '@sha256:c912e3023638a2349ada6c1c2a9863695560fcdcb1d7e4c69977d31fcb10627f'
+          ingestionVersion: '@sha256:df9c485687a25e197b60529f81dc5a57afb24f582b013c71645b015169aa8ef0'
   template:
     metadata:
       name: 'mlops-ingestion-scaledjob-{{.nameNormalized}}'
