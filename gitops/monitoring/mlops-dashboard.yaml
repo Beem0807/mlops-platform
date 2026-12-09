@@ -55,6 +55,33 @@ spec:
                   fraud-detection.json: |
                     {
                       "uid": "mlops-fraud-detection",
+                      # ── Why every fraud_ expression is wrapped in max() ──
+                      #
+                      # The exporter is a 1-replica Deployment scraped by a
+                      # PodMonitor, so there is one series per POD - and during
+                      # any pod replacement there are briefly two. A bare
+                      # `fraud_amount_drift_score` then draws two lines for one
+                      # value until the old series goes stale (5m) and ages out
+                      # of the lookback.
+                      #
+                      # A ServiceMonitor does not fix this and is worth saying
+                      # so: the Prometheus Operator creates one scrape target
+                      # per ENDPOINT behind a Service - that is, per pod IP -
+                      # not one per Service. Two pods behind a Service give two
+                      # targets and two series, exactly as here. The exporter
+                      # has no Service at all.
+                      #
+                      # max() rather than avg() or min(): these are
+                      # single-valued gauges, so the aggregator only decides
+                      # which of two overlapping pods wins for a few minutes,
+                      # and max() is the conventional way to say "collapse
+                      # duplicates" without claiming the two are comparable.
+                      #
+                      # NOTE the alert expressions in mlops-alerts.yaml are
+                      # still bare, so /alerts can briefly show two pending
+                      # alerts for one condition during a rollout. Changing a
+                      # rule needs `promtool check rules` to validate it, which
+                      # is not wired into CI yet.
                       "title": "MLOps - Fraud Detection",
                       "tags": [
                         "mlops",
@@ -94,7 +121,7 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "fraud_dataset_drifted",
+                              "expr": "max(fraud_dataset_drifted)",
                               "refId": "A"
                             }
                           ],
@@ -156,7 +183,7 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "fraud_drifted_columns",
+                              "expr": "max(fraud_drifted_columns)",
                               "refId": "A"
                             }
                           ],
@@ -207,7 +234,7 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "time() - fraud_drift_last_success_timestamp_seconds",
+                              "expr": "time() - max(fraud_drift_last_success_timestamp_seconds)",
                               "refId": "A"
                             }
                           ],
@@ -259,7 +286,7 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "fraud_drift_current_rows",
+                              "expr": "max(fraud_drift_current_rows)",
                               "refId": "A"
                             }
                           ],
@@ -306,12 +333,12 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "fraud_amount_drift_score",
+                              "expr": "max(fraud_amount_drift_score)",
                               "legendFormat": "Amount  (normed Wasserstein)",
                               "refId": "A"
                             },
                             {
-                              "expr": "fraud_drift_threshold",
+                              "expr": "max(fraud_drift_threshold)",
                               "legendFormat": "threshold",
                               "refId": "B"
                             }
@@ -351,17 +378,17 @@ spec:
                           "datasource": null,
                           "targets": [
                             {
-                              "expr": "fraud_pca_drift_share",
+                              "expr": "max(fraud_pca_drift_share)",
                               "legendFormat": "share of 28 drifted",
                               "refId": "A"
                             },
                             {
-                              "expr": "fraud_pca_drift_max",
+                              "expr": "max(fraud_pca_drift_max)",
                               "legendFormat": "largest single score",
                               "refId": "B"
                             },
                             {
-                              "expr": "fraud_drift_threshold",
+                              "expr": "max(fraud_drift_threshold)",
                               "legendFormat": "threshold",
                               "refId": "C"
                             }
