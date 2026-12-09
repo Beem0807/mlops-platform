@@ -21,7 +21,25 @@ FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf22
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    # There is no git in this image, on purpose - a training step has no
+    # business holding a credential to clone with, which is also why
+    # preprocessing/fetch.py resolves the dataset by content hash instead of
+    # running `dvc pull`.
+    #
+    # MLflow does not know that. mlflow.utils.git_utils probes for a source
+    # commit, branch and remote URL on every run, and each miss prints a
+    # 20-line GitPython block explaining how to install git - about 60 lines
+    # per step, ahead of anything the step itself logs. The MLflow Host-header
+    # rejection that broke the previous run was a single line in output like
+    # this.
+    #
+    # `quiet` is GitPython's own documented value for the probe it suggests in
+    # the message. Nothing is lost: run provenance is logged explicitly as
+    # MLflow TAGS - git_sha, image_source_sha, dvc_rev - which are queryable,
+    # whereas git_utils' auto-detection would describe a checkout that does
+    # not exist in this container.
+    GIT_PYTHON_REFRESH=quiet
 
 WORKDIR /app
 

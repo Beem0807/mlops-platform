@@ -102,13 +102,38 @@ spec:
 
             # ── Artifact store ──────────────────────────────────────────────
             artifactRoot:
-              # Artifacts are proxied through the tracking server rather than
-              # written directly by clients. That is what lets pipeline steps
-              # (mlops-pipeline, read/write) and the KServe storage-initializer
-              # (mlops-serving, read-only) reach the same artifacts under
-              # different IAM roles, and keeps S3 credentials out of client
-              # environments entirely.
-              proxiedArtifactStorage: true
+              # Clients write S3 directly. NOT proxied through the tracking
+              # server, and the reason is the one thing this platform needs
+              # from a model registry.
+              #
+              # With proxiedArtifactStorage: true the chart passes
+              # --artifacts-destination plus --serve-artifacts, and MLflow then
+              # records every artifact under its own indirection scheme:
+              #
+              #   mlflow-artifacts:/1/models/m-f722660cfac441dc.../artifacts
+              #
+              # That URI resolves only by asking the tracking server. KServe's
+              # storage-initializer speaks s3://, so a model registered that way
+              # cannot be served - and publish_model.py refuses it rather than
+              # registering something unservable:
+              #
+              #   expected an s3:// artifact location, got 'mlflow-artifacts:/...'
+              #   MLflow's artifactRoot must point at S3 for the served model to
+              #   be reachable by KServe.
+              #
+              # false makes the chart pass --default-artifact-root=s3://... and
+              # drop --serve-artifacts, so the recorded URI is the S3 object
+              # itself. The registered artifact and the served artifact become
+              # the same bytes at the same address, which is the property the
+              # registry exists to provide here.
+              #
+              # The credentials argument for proxying does not apply: every
+              # client already has an IRSA identity scoped to this bucket -
+              # mlops-pipeline read/write for the pipeline steps and the
+              # tracking server, mlops-serving read-only for the predictor - so
+              # nothing gains a static key by writing directly, and the proxy
+              # was only adding a hop that broke the URI.
+              proxiedArtifactStorage: false
               s3:
                 enabled: true
                 bucket: nabeem-fraud-detection-artifacts
