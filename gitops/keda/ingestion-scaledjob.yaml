@@ -25,6 +25,7 @@ spec:
         values:
           accountId: '{{index .metadata.annotations "aws-account-id"}}'
           region: '{{index .metadata.labels "region"}}'
+          pipelineRoleArn: '{{index .metadata.annotations "mlops-pipeline-role-arn"}}'
 
           # ── The one field a human edits in this file ──────────────────────
           #
@@ -64,6 +65,43 @@ spec:
             # loop. A pod idling for a week cannot be consolidated away by
             # Karpenter, so the cost of waiting is a node rather than a pod.
             resources:
+              # ── The identity the Job runs as ─────────────────────────────
+              #
+              # Created here because nothing else creates it. It is referenced
+              # once, by serviceAccountName on the Job template below, and
+              # without it KEDA's Job is admitted and then never produces a
+              # pod. The message stays on the queue, the ScaledJob reports a
+              # Job, and the only sign is an event on the Job rather than
+              # anything in `kubectl get pods`:
+              #
+              #   Error creating: pods "fraud-detection-ingestion-7cgdm-" is
+              #   forbidden: error looking up service account
+              #   mlops-system/mlops-pipeline: serviceaccount
+              #   "mlops-pipeline" not found
+              #
+              # Which reads like an RBAC problem and is an absent object.
+              #
+              # The role is the read/write pipeline role - the same identity
+              # Kubeflow's steps and MLflow use - because the worker needs S3
+              # read/write on the datasets bucket for `dvc push` and SQS
+              # receive/delete to consume the trigger. The platform's
+              # terraform/mlops-workload-irsa.tf trusts
+              # `system:serviceaccount:mlops-system:*`, so the name is free but
+              # the namespace is not.
+              #
+              # NOT the serving role: that one is read-only on S3 apart from a
+              # PutObject scoped to observations/, so `dvc push` would 403.
+              - apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: mlops-pipeline
+                  namespace: mlops-system
+                  annotations:
+                    eks.amazonaws.com/role-arn: {{ .values.pipelineRoleArn }}
+                  labels:
+                    app.kubernetes.io/name: fraud-detection-ingestion
+                    app.kubernetes.io/part-of: mlops-platform
+
               # Tells KEDA which AWS identity to poll the queue with. With
               # provider `aws` and neither roleArn nor identityOwner set, KEDA
               # uses the OPERATOR's ServiceAccount identity - which is the

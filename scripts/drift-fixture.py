@@ -79,8 +79,31 @@ def perturb(frame: pd.DataFrame, mode: str, strength: float, seed: int) -> pd.Da
             out[column] = out[column] + strength
 
     elif mode == "rate":
-        # Oversample the positives. Features are untouched on purpose: input
-        # drift detection will report nothing, which is the point.
+        # Oversample the positives. No feature is edited - and input drift
+        # fires anyway, which is the whole reason this mode exists.
+        #
+        # The intuition says otherwise, so it was measured rather than argued,
+        # against evidently 0.7.23 with a 2000-row reference and 1000 sampled
+        # rows (DRIFT_THRESHOLD 0.1, DATASET_DRIFT_SHARE 0.5):
+        #
+        #   mode    strength   PCA drifted   dataset_drifted   amount score
+        #   none    1.0          0/28          False             0.0371
+        #   rate    4.0         19/28          True              0.0241
+        #   rate    5.0         20/28          True              0.0256
+        #   amount  5.0          0/28          False             1.2878
+        #
+        # Fraud rows occupy different regions of feature space than legitimate
+        # ones - that separability is what makes the model possible at all - so
+        # changing the mix necessarily moves the marginal distributions. It
+        # cannot not: the marginal is a weighted average of the two
+        # class-conditional distributions, and this reweights it.
+        #
+        # Note what `rate` leaves alone: the Amount score stays at noise level
+        # (0.024 against a 0.1 threshold) while two thirds of the components
+        # trip. That is the opposite shape from `amount` above, and the pair is
+        # what shows the two signals are measuring different things.
+        #
+        # So this is NOT a negative control. `none` is the negative control.
         positives = out[out[TARGET] == 1]
         extra = positives.sample(
             n=int(len(positives) * max(strength - 1, 0)),

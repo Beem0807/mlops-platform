@@ -547,6 +547,7 @@ def check_readme_test_counts() -> None:
                "pytest is not installed for this interpreter")
         return
     wrong = []
+    total = 0
     for path in sorted((ROOT / "tests").glob("test_*.py")):
         done = subprocess.run(
             [sys.executable, "-m", "pytest", str(path), "--collect-only", "-q"],
@@ -558,9 +559,23 @@ def check_readme_test_counts() -> None:
             wrong.append(f"{path.name}: could not collect ({reason})")
             continue
         actual = found.group(1)
+        total += int(actual)
         if claimed.get(path.name) != actual:
             wrong.append(f"{path.name}: README={claimed.get(path.name)} actual={actual}")
-    record(FAIL if wrong else PASS, f"README test counts ({len(claimed)} listed)", "; ".join(wrong))
+
+    # The header total, which drifts separately from the per-file counts and
+    # for a duller reason: someone adds tests, updates the one line next to the
+    # file they touched, and never looks at the summary. It read 346 against an
+    # actual 373 - every per-file number correct, the sum 27 behind, and this
+    # check passing throughout because it only ever compared the parts.
+    header = re.search(r"pytest suite\s*[-–]\s*(\d+)\s+tests", readme)
+    if not header:
+        wrong.append("no `pytest suite - N tests` header to check the total against")
+    elif int(header.group(1)) != total:
+        wrong.append(f"header total README={header.group(1)} actual={total}")
+
+    record(FAIL if wrong else PASS, f"README test counts ({len(claimed)} listed, {total} tests)",
+           "; ".join(wrong))
 
 
 def check_readme_sync_waves() -> None:
@@ -991,6 +1006,60 @@ def check_logger_store_agrees() -> None:
     )
 
 
+def check_service_accounts_exist() -> None:
+    """Every `serviceAccountName` in gitops/ names a ServiceAccount we create.
+
+    A pod template may reference any name; the API server only objects when it
+    tries to create the pod. For a Deployment that is loud. For a KEDA
+    ScaledJob it is not: KEDA creates the Job, the Job is admitted, and the pod
+    is never created. `kubectl get scaledjob` looks right, `kubectl get pods`
+    is empty, the SQS message stays on the queue, and the only evidence is an
+    event on a Job nobody is watching:
+
+      Error creating: pods "fraud-detection-ingestion-7cgdm-" is forbidden:
+      error looking up service account mlops-system/mlops-pipeline:
+      serviceaccount "mlops-pipeline" not found
+
+    which reads like an RBAC problem and is an absent object. `mlops-pipeline`
+    was referenced once and created nowhere for the life of the manifest.
+
+    Scoped to gitops/, where this repository authors raw resources. Pods from
+    the Kubeflow kustomize base reference ServiceAccounts that base also
+    creates, and chart-created ones (MLflow's) are named through chart values
+    rather than a serviceAccountName field, so neither is in scope here.
+    """
+    declared: dict[str, str] = {}
+    referenced: list[tuple[str, str, int]] = []
+
+    for path in sorted((ROOT / "gitops").rglob("*.yaml")):
+        lines = path.read_text().splitlines()
+        rel = str(path.relative_to(ROOT))
+        for number, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            found = re.search(r"serviceAccountName:\s*(\S+)", line)
+            if found:
+                referenced.append((found.group(1).strip("'\""), rel, number))
+            if re.search(r"kind:\s*ServiceAccount\s*$", line):
+                # The name follows inside the next few lines, under metadata.
+                for ahead in lines[number : number + 6]:
+                    name = re.match(r"\s+name:\s*(\S+)", ahead)
+                    if name:
+                        declared.setdefault(name.group(1).strip("'\""), rel)
+                        break
+
+    missing = [
+        f"{where}:{line} references {name}, which no ServiceAccount in gitops/ creates"
+        for name, where, line in referenced
+        if name not in declared
+    ]
+    record(
+        FAIL if missing else PASS,
+        f"referenced ServiceAccounts exist ({len(referenced)} references)",
+        "; ".join(missing),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -1014,6 +1083,7 @@ CHECKS = [
     check_kubeflow_render,
     check_public_ingress_is_bounded,
     check_logger_store_agrees,
+    check_service_accounts_exist,
 ]
 
 

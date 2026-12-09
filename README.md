@@ -224,7 +224,7 @@ pipelines/
                                 runnable from its UI in one click. The compiled
                                 YAML is a build artifact and is gitignored
 
-tests/                          pytest suite - 346 tests, no network, no AWS
+tests/                          pytest suite - 373 tests, no network, no AWS
   conftest.py                   sys.path = the images' PYTHONPATH, so a test
                                 imports exactly what a container imports
   test_events.py                the SQS trust boundary (26)
@@ -234,6 +234,7 @@ tests/                          pytest suite - 346 tests, no network, no AWS
   test_github_auth.py           App JWT, verified cryptographically (19)
   test_schema.py                the dataset contract (19)
   test_drift.py                 drift detection (17)
+  test_drift_fixture.py         what each --mode actually perturbs (12)
   test_fetch.py                 fetch by content hash, via moto (16)
   test_training.py              the generalisation gap is measured (28)
   test_pin_images.py            digest pinning + image-input drift (24)
@@ -628,15 +629,20 @@ the model possible, so changing the class mix necessarily moves the marginal
 distributions. Input drift can therefore fire without any feature being
 touched.
 
-Two ways to use it:
+Two ways to use it, and they are not interchangeable: `--out` writes a CSV and
+sends nothing, `--predict-url` POSTs rows and writes no file.
 
 ```bash
+# once: pandas is not in the system python
+python3 -m venv .venv && .venv/bin/pip install -q pandas requests
+
 # exercise ingestion -> commit -> training
-./scripts/drift-fixture.py --mode amount --out /tmp/batch-002.csv
+.venv/bin/python scripts/drift-fixture.py --mode amount --out /tmp/batch-002.csv
 aws s3 cp /tmp/batch-002.csv s3://nabeem-fraud-detection-datasets/raw/batch-002.csv
 
 # exercise serving -> payload logs -> drift alert
-./scripts/drift-fixture.py --mode amount --predict-url https://<isvc>/v1/models/fraud-detection:predict
+.venv/bin/python scripts/drift-fixture.py --mode amount \
+  --predict-url https://<isvc>/v1/models/fraud-detection:predict
 ```
 
 ### Why there is no `dvc.yaml`

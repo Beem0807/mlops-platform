@@ -89,8 +89,13 @@ So a promotion is one commit touching two lines, reviewed, and reverted with
 3. Edit the two paths above to `N`. One commit.
 4. ArgoCD rolls the predictor. KServe's storage-initializer pulls the new
    artifacts; the exporter restarts and loads the new reference.
-5. Watch `fraud_amount_drift_score` and the predictor's readiness. A rollback
-   is `git revert` of step 3.
+5. Verify both halves landed, not just the predictor. The failure mode unique
+   to this step is `modelUri` and `referenceData` naming different versions:
+   the exporter then compares live traffic against another model's training
+   data and reports a plausible number that is wrong in an unknown direction.
+   [deployment.md §7](deployment.md#7-verify-monitoring-after-a-promotion)
+   is the procedure — the version check, then the exporter, the dashboard, the
+   alert and its delivery. A rollback is `git revert` of step 3.
 
 ## What this costs
 
