@@ -56,7 +56,7 @@ spec:
           # not there, or misses drift that is, and it fails silently because a
           # comparison against the wrong baseline still yields a plausible
           # number. See docs/model-promotion.md.
-          monitoringVersion: '@sha256:05cf76ec6a0a1ca919948d906620a0053d837b4f5e0d4a7320abe7d0cb9ba2ea'
+          monitoringVersion: '@sha256:2a9455a7fe41b24a5f2987a560b057ab9213db6b9402509ef9ea99051d7eb208'
           referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/2/training-data.parquet'
 
           # ── Where production traffic is read from ────────────────────────
