@@ -1,0 +1,375 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: mlops-kserve-config
+  namespace: argocd
+  annotations:
+    # Wave 2, the SAME wave as the kserve chart. They are separate Applications
+    # but not ordered relative to each other: the controller reads this
+    # ConfigMap continuously, so it being briefly absent while the controller
+    # starts is survivable, whereas a wave gap would leave the controller
+    # running with no configuration at all for a whole wave.
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/part-of: mlops-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: kserve
+spec:
+  # ── Why this ConfigMap is not rendered by the chart ──────────────────────────
+  #
+  # `inferenceservice-config` is KServe's entire controller configuration, and
+  # one key of it - `logger` - is the only place the payload-log blob store can
+  # be enabled. The agent builds a store only when `--log-store-path` is
+  # non-empty:
+  #
+  #   cmd/agent/main.go
+  #     if logStorePath != nil && *logStorePath != "" {
+  #         store, err = kfslogger.NewStoreForScheme(
+  #             logUrlParsed.Scheme, *logStorePath, marshaller, log)
+  #     }
+  #
+  # and that flag comes from the controller's config, never from the
+  # InferenceService:
+  #
+  #   pkg/webhook/admission/pod/agent_injector.go
+  #     storagePath := ""
+  #     if ag.loggerConfig.Store != nil {
+  #         if ag.loggerConfig.Store.Path != nil {
+  #             storagePath = *ag.loggerConfig.Store.Path
+  #         }
+  #     }
+  #
+  # Only `logger-sink-url` and `logger-mode` travel from an InferenceService to
+  # the agent, as internal pod annotations; pkg/constants/constants.go defines
+  # no others. So `logger.storage`, `logger.batchSize` and
+  # `logger.batchInterval` on an InferenceService are accepted by the CRD and
+  # ignored. With the chart's `logger` JSON - which has no `storage` key - the
+  # agent accepts every batch and discards it:
+  #
+  #   {"severity":"ERROR","caller":"logger/dispatcher.go:55",
+  #    "message":"Logger store not configured, cannot store batch"}
+  #
+  # in the predictor's `agent` container and nowhere else. The InferenceService
+  # stays Ready, predictions are correct, `observations/` stays empty, and the
+  # drift dashboard reads `No data`.
+  #
+  # ── Why the whole ConfigMap, rather than a patch ─────────────────────────────
+  #
+  # The first attempt was a second Application owning only `data.logger`, with
+  # `ignoreDifferences` on that path in the chart's Application and
+  # server-side apply for per-field ownership. It does not work, and the reason
+  # is not fixable by configuration: ArgoCD records ownership in the
+  # `argocd.argoproj.io/tracking-id` ANNOTATION, which holds exactly one
+  # Application id. Two Applications each write their own, each then sees the
+  # other's as drift, and with selfHeal on both it never settles -
+  #
+  #   mlops-kserve-in-cluster-local and mlops-kserve-logger-store-in-cluster-local
+  #
+  # fought over it continuously. Server-side apply makes `data` keys
+  # individually owned, but the tracking annotation is itself a contested
+  # field, so no amount of ignoreDifferences helps. One object, one
+  # Application.
+  #
+  # ── How the chart is persuaded to skip exactly one resource ──────────────────
+  #
+  # Two obvious attempts fail, both recorded because each looks correct:
+  #
+  #   kserve.inferenceServiceConfig.enabled: false   DOES NOTHING.
+  #     The template is `enabled | default createSharedResources`, and sprig's
+  #     `default` treats `false` as empty - so it returns the default and the
+  #     ConfigMap is rendered anyway. Verified by rendering it.
+  #
+  #   kserve.createSharedResources: false            TOO BROAD.
+  #     It also drops ClusterStorageContainer/default, which fetches the model
+  #     into the predictor, and Issuer/selfsigned-issuer.
+  #
+  # Those two have their own flags, so gitops/kserve/kserve.yaml sets
+  # createSharedResources: false and re-enables both explicitly. Diffing the
+  # two renders confirms the ConfigMap is then the ONLY resource removed.
+  #
+  # ── The cost, stated plainly ─────────────────────────────────────────────────
+  #
+  # 16 keys of upstream defaults are now pinned here, including components this
+  # platform does not use. A KServe version bump that changes any of them will
+  # not reach the cluster. That is why scripts/verify.py re-renders the chart
+  # and diffs it against this file: upstream drift becomes a failed build
+  # rather than a stale default nobody reads. Regenerate with
+  #
+  #   helm template kserve oci://ghcr.io/kserve/charts/kserve-resources \
+  #     --version v0.21.0 --namespace mlops-system -f <this app's values>
+  #
+  # `_example` is deliberately absent. It is 633 lines of inline documentation
+  # KServe ships inside the ConfigMap; no key is read from it.
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # Feeds `ingress.ingressDomain` below. InferenceServices are
+          # published at <name>-<namespace>.platform.<domain>, covered by the
+          # platform's existing *.platform.<domain> ACM wildcard.
+          domainName: '{{index .metadata.annotations "domain-name"}}'
+  template:
+    metadata:
+      name: 'mlops-kserve-config-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: mlops-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: kserve
+    spec:
+      project: mlops
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: mlops-kserve-config
+          values: |
+            resources:
+              - apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: inferenceservice-config
+                  namespace: mlops-system
+                data:
+                  agent: |-
+                    {
+                        "image" : "kserve/agent:v0.21.0",
+                        "memoryRequest": "100Mi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "100m",
+                        "cpuLimit": "1"
+                    }
+                  autoscaler: |-
+                    {
+                      "scaleUpStabilizationWindowSeconds": "0",
+                      "scaleDownStabilizationWindowSeconds": "300"
+                    }
+                  batcher: |-
+                    {
+                        "image" : "kserve/agent:v0.21.0",
+                        "memoryRequest": "1Gi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "1",
+                        "cpuLimit": "1",
+                        "maxBatchSize": "32",
+                        "maxLatency": "5000"
+                    }
+                  credentials: |-
+                    {
+                       "storageSpecSecretName": "storage-config",
+                       "storageSecretNameAnnotation": "serving.kserve.io/secretName",
+                       "gcs": {
+                           "gcsCredentialFileName": "gcloud-application-credentials.json"
+                       },
+                       "s3": {
+                           "s3AccessKeyIDName": "AWS_ACCESS_KEY_ID",
+                           "s3SecretAccessKeyName": "AWS_SECRET_ACCESS_KEY",
+                           "s3Endpoint": "",
+                           "s3UseHttps": "",
+                           "s3Region": "",
+                           "s3VerifySSL": "",
+                           "s3UseVirtualBucket": "",
+                           "s3UseAnonymousCredential": "",
+                           "s3CABundleConfigMap": "",
+                           "s3CABundle": ""
+                       }
+                    }
+                  # ── The single most consequential setting in this file ───────
+                  #
+                  # Was kserve.controller.deploymentMode in the chart's values.
+                  #
+                  # "Standard" is plain Kubernetes: Deployments, Services, HPAs
+                  # and Ingresses. An InferenceService is then served by the AWS
+                  # Load Balancer Controller the platform already runs, behind
+                  # the ACM certificate it already has. No Knative, no Istio, no
+                  # second ingress controller, no second certificate authority.
+                  #
+                  # The chart's default is "Knative", which needs Knative
+                  # Serving and an Istio ingress gateway.
+                  #
+                  # Note the name. In v0.21.0 the enum was renamed:
+                  #
+                  #   LegacyRawDeployment = "RawDeployment" // deprecated
+                  #   Standard            = "Standard"
+                  #   LegacyServerless    = "Serverless"    // deprecated
+                  #
+                  # "RawDeployment" is still normalised by ParseDeploymentMode
+                  # so it would work, but it is the deprecated spelling - most
+                  # tutorials still use it.
+                  deploy: |-
+                    {
+                      "defaultDeploymentMode": "Standard"
+                    }
+                  explainers: |-
+                    {
+                        "art": {
+                            "image" : "kserve/art-explainer",
+                            "defaultImageVersion": "v0.21.0"
+                        }
+                    }
+                  inferenceService: |-
+                    {
+                      "resource": {
+                        "cpuLimit": "1",
+                        "cpuRequest": "1",
+                        "memoryLimit": "2Gi",
+                        "memoryRequest": "2Gi"
+                      }
+                    }
+                  # ── Was the whole kserve.controller.gateway block ────────────
+                  #
+                  # ingressDomain + domainTemplate produce hostnames like
+                  # fraud-detection-mlops.platform.<domain>, covered by the
+                  # platform's existing *.platform.<domain> ACM wildcard.
+                  # ExternalDNS picks the record up from the generated Ingress.
+                  #
+                  # domainTemplate's braces are KSERVE's template syntax,
+                  # evaluated by the controller when an InferenceService is
+                  # created - not by Helm and not by ArgoCD. The backticks make
+                  # ArgoCD's Go templating emit them literally; without them,
+                  # goTemplateOptions missingkey=error fails the render on
+                  # `.Name` and no Application is generated at all.
+                  #
+                  # ingressClassName is `alb`, not the chart's default `istio`.
+                  # It is what actually routes an InferenceService through the
+                  # platform's existing ALB controller. enableGatewayApi stays
+                  # false because that path would need a GatewayClass this
+                  # platform does not provide.
+                  #
+                  # urlScheme is https and only sets what KServe writes into
+                  # status.url - it configures no load balancer. TLS terminates
+                  # at the ALB, which reaches the predictor over plain http.
+                  # The listener, the redirect and the certificate come from
+                  # the alb.ingress.kubernetes.io/* annotations on the
+                  # InferenceService. Keep the two in step: an http:// here
+                  # would advertise an address that only redirects.
+                  #
+                  # The knative* and istio* entries are upstream defaults kept
+                  # verbatim. They are inert in Standard mode and removing them
+                  # would be a silent deviation from the chart for no gain.
+                  ingress: |-
+                    {
+                        "enableGatewayApi": false,
+                        "kserveIngressGateway" : "kserve/kserve-ingress-gateway",
+                        "ingressGateway" : "knative-serving/knative-ingress-gateway",
+                        "knativeLocalGatewayService" : "",
+                        "localGateway" : "knative-serving/knative-local-gateway",
+                        "localGatewayService" : "knative-local-gateway.istio-system.svc.cluster.local",
+                        "ingressClassName" : "alb",
+                        "ingressDomain"  : "platform.{{ .values.domainName }}",
+                        "additionalIngressDomains": [
+                        ],
+                        "domainTemplate": "{{ `{{ .Name }}-{{ .Namespace }}.{{ .IngressDomain }}` }}",
+                        "pathTemplate": "",
+                        "urlScheme": "https",
+                        "disableIstioVirtualHost": false,
+                        "disableIngressCreation": false,
+                        "disableHTTPRouteTimeout": false
+                    }
+                  localModel: |-
+                    {
+                      "enabled": false,
+                      "jobNamespace": "kserve-localmodel-jobs",
+                      "jobTTLSecondsAfterFinished": 3600,
+                      "defaultJobImage": "kserve/storage-initializer:v0.21.0",
+                      "fsGroup": 1000,
+                      "reconcilationFrequencyInSecs": 60,
+                      "disableVolumeManagement": false
+                    }
+                  # ── The key this whole Application exists for ────────────────
+                  #
+                  # `storage` is what makes payload logging work at all; see
+                  # the header. `path` only has to be non-empty - its value
+                  # becomes one more key segment, after the component:
+                  #
+                  #   observations/<ns>/<isvc>/predictor/payloads/<id>-<type>.parquet
+                  #
+                  # `format` is load-bearing. The default is json, and
+                  # src/monitoring/payloads.py filters on `.endswith(".parquet")`
+                  # - so json writes objects the consumer skips in silence.
+                  #
+                  # batchSize and batchInterval belong here too, NOT on the
+                  # InferenceService, where they were set for months and did
+                  # nothing. Without batching every inference is one S3 PUT.
+                  #
+                  # The bucket and prefix are not here: they come from
+                  # spec.predictor.logger.url on the InferenceService, which is
+                  # the one logger setting that does travel from the isvc.
+                  # scripts/verify.py checks the two still agree.
+                  logger: |-
+                    {
+                        "image" : "kserve/agent:v0.21.0",
+                        "memoryRequest": "100Mi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "100m",
+                        "cpuLimit": "1",
+                        "defaultUrl": "http://default-broker",
+                        "storage": {
+                            "path": "payloads",
+                            "parameters": { "format": "parquet" }
+                        },
+                        "batchSize": 100,
+                        "batchInterval": "60s"
+                    }
+                  metricsAggregator: |-
+                    {
+                      "enableMetricAggregation": "false",
+                      "enablePrometheusScraping" : "false"
+                    }
+                  opentelemetryCollector: |-
+                    {
+                      "scrapeInterval": "5s",
+                      "metricReceiverEndpoint": "keda-otel-scaler.keda.svc:4317",
+                      "metricScalerEndpoint": "keda-otel-scaler.keda.svc:4318",
+                      "resource": {
+                          "cpuLimit": "1",
+                          "memoryLimit": "2Gi",
+                          "cpuRequest": "200m",
+                          "memoryRequest": "512Mi"
+                      }
+                    }
+                  router: |-
+                    {
+                        "image" : "kserve/router:v0.21.0",
+                        "memoryRequest": "100Mi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "100m",
+                        "cpuLimit": "1",
+                        "imagePullPolicy": "IfNotPresent",
+                        "imagePullSecrets": []
+                    }
+                  security: |-
+                    {
+                      "autoMountServiceAccountToken": true
+                    }
+                  service: |-
+                    {
+                      "serviceClusterIPNone": false
+                    }
+                  storageInitializer: |-
+                    {
+                        "image" : "kserve/storage-initializer:v0.21.0",
+                        "memoryRequest": "100Mi",
+                        "memoryLimit": "1Gi",
+                        "cpuRequest": "100m",
+                        "cpuLimit": "1",
+                        "caBundleConfigMapName": "",
+                        "caBundleVolumeMountPath": "/etc/ssl/custom-certs",
+                        "enableModelcar": true,
+                        "uidModelcar": 1010,
+                        "cpuModelcar": "10m",
+                        "memoryModelcar": "15Mi"
+                    }
+      destination:
+        server: '{{.server}}'
+        namespace: mlops-system
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

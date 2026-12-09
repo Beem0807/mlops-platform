@@ -87,7 +87,7 @@ spec:
           #
           # The bucket and prefix come from here. Whether a store exists at
           # all, and whether it writes parquet, comes from
-          # gitops/kserve/kserve-logger-store.yaml - see the logger block below
+          # gitops/kserve/kserve-config.yaml - see the logger block below
           # for why those cannot be set on an InferenceService.
           observationsUri: 's3://nabeem-fraud-detection-artifacts/observations'
   template:
@@ -366,9 +366,9 @@ spec:
                     #
                     # So `batchSize: 100` and `batchInterval: 60s` were set on
                     # this spec for months and did nothing. They now live in
-                    # gitops/kserve/kserve-logger-store.yaml, which patches the
-                    # `logger` key of inferenceservice-config and is where the
-                    # blob store is enabled at all. Without that patch the
+                    # gitops/kserve/kserve-config.yaml, which owns the whole
+                    # inferenceservice-config ConfigMap and is where the blob
+                    # store is enabled at all. Without its `logger` key the
                     # agent accepts every batch and discards it:
                     #
                     #   "message":"Logger store not configured, cannot store batch"

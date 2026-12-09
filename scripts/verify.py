@@ -906,7 +906,7 @@ def check_logger_store_agrees() -> None:
     drift panel that reads No data.
     """
     isvc = (ROOT / "gitops" / "fraud-detection" / "inference-service.yaml").read_text()
-    patch = ROOT / "gitops" / "kserve" / "kserve-logger-store.yaml"
+    patch = ROOT / "gitops" / "kserve" / "kserve-config.yaml"
     exporter = (ROOT / "gitops" / "fraud-detection" / "drift-exporter.yaml").read_text()
     problems: list[str] = []
 
@@ -914,6 +914,7 @@ def check_logger_store_agrees() -> None:
         record(FAIL, "logger store is configured and agrees", f"{patch.name} is missing")
         return
     patch_text = patch.read_text()
+    chart = (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text()
 
     def resolve(text: str, raw: str) -> str | None:
         """Follow `{{ .values.name }}` back to its generator literal.
@@ -941,8 +942,19 @@ def check_logger_store_agrees() -> None:
         problems.append("the patch sets no logger storage.path, so no store is built")
     if '"format": "parquet"' not in patch_text:
         problems.append('the patch does not set format parquet, which payloads.py requires')
-    if "/data/logger" not in (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text():
-        problems.append("kserve.yaml does not ignore /data/logger, so the chart reverts the patch")
+    # The chart must not render a competing inferenceservice-config. Two
+    # ArgoCD Applications cannot co-own one object - ownership is a
+    # single-valued tracking annotation - so a chart that renders it again
+    # does not merge, it fights, and payload logging flaps with it.
+    if "createSharedResources: false" not in chart:
+        problems.append("kserve.yaml does not set createSharedResources: false, "
+                        "so the chart renders a competing ConfigMap")
+    # ...and the two resources that flag also removes must be re-enabled, or
+    # the predictor has nothing to fetch its model with.
+    for flag in ("certManager", "storagecontainer"):
+        if f"{flag}:\n                enabled: true" not in chart:
+            problems.append(f"kserve.yaml does not re-enable {flag}, which "
+                            "createSharedResources: false removes")
 
     # The exporter reads the same prefix the agent writes to.
     if url:
@@ -964,6 +976,97 @@ def check_logger_store_agrees() -> None:
     record(
         FAIL if problems else PASS,
         "logger store is configured and agrees",
+        "; ".join(problems),
+    )
+
+
+# Keys this platform deliberately owns, so an upstream difference in them is
+# intended rather than drift. Everything else must match the chart exactly.
+KSERVE_CONFIG_OURS = ("deploy", "ingress", "logger")
+
+
+def check_kserve_config_matches_chart() -> None:
+    """gitops/kserve/kserve-config.yaml vendors KServe's whole controller config.
+
+    That is the price of configuring the payload-log store at all: the store
+    lives in one key of inferenceservice-config, the chart hardcodes that key,
+    and two Applications cannot co-own the object. So 16 keys of upstream
+    defaults are now pinned in this repository - including components this
+    platform does not use.
+
+    The failure mode is quiet and slow: a KServe bump changes a default, the
+    vendored copy keeps the old one, and nothing anywhere reports a difference
+    between the chart we deploy and the config we hand it. This check renders
+    the chart at the version kserve.yaml pins and diffs it, so that becomes a
+    failed build.
+
+    Three keys are excluded because we own them on purpose - `deploy` and
+    `ingress` moved here from the chart's values, and `logger` is the reason
+    the file exists. A key appearing or disappearing upstream is still caught,
+    because the key SETS are compared first.
+    """
+    import json
+
+    if not shutil.which("helm"):
+        record(SKIP, "vendored kserve config matches the chart", "helm not available")
+        return
+
+    chart_app = (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text()
+    version = re.search(r"targetRevision:\s*(v[\d.]+)", chart_app)
+    if not version:
+        record(FAIL, "vendored kserve config matches the chart", "no chart version in kserve.yaml")
+        return
+
+    done = subprocess.run(
+        ["helm", "template", "kserve",
+         "oci://ghcr.io/kserve/charts/kserve-resources",
+         "--version", version.group(1), "--namespace", "mlops-system"],
+        capture_output=True, text=True, check=False,
+    )
+    if done.returncode != 0:
+        record(SKIP, "vendored kserve config matches the chart",
+               f"helm template failed: {done.stderr.strip().splitlines()[-1:] or ''}")
+        return
+
+    import yaml as _yaml
+
+    upstream = None
+    for doc in _yaml.safe_load_all(done.stdout):
+        if isinstance(doc, dict) and doc.get("kind") == "ConfigMap" \
+                and doc.get("metadata", {}).get("name") == "inferenceservice-config":
+            upstream = doc["data"]
+    if upstream is None:
+        record(FAIL, "vendored kserve config matches the chart",
+               "the chart rendered no inferenceservice-config")
+        return
+
+    values = _yaml.safe_load(
+        re.sub(r"\{\{.*?\}\}", "PLACEHOLDER",
+               _yaml.safe_load((ROOT / "gitops" / "kserve" / "kserve-config.yaml").read_text())
+               ["spec"]["template"]["spec"]["source"]["helm"]["values"])
+    )
+    ours = values["resources"][0]["data"]
+
+    problems: list[str] = []
+    # `_example` is 633 lines of inline documentation and is deliberately absent.
+    expected = set(upstream) - {"_example"}
+    if set(ours) != expected:
+        for key in sorted(expected - set(ours)):
+            problems.append(f"{key}: upstream has it, we do not")
+        for key in sorted(set(ours) - expected):
+            problems.append(f"{key}: we have it, upstream does not")
+
+    for key in sorted(set(ours) & expected - set(KSERVE_CONFIG_OURS)):
+        try:
+            if json.loads(ours[key]) != json.loads(upstream[key]):
+                problems.append(f"{key}: differs from the chart")
+        except json.JSONDecodeError as error:
+            problems.append(f"{key}: not valid JSON ({error})")
+
+    record(
+        FAIL if problems else PASS,
+        f"vendored kserve config matches the chart ({len(expected)} keys, "
+        f"{len(KSERVE_CONFIG_OURS)} ours)",
         "; ".join(problems),
     )
 
@@ -991,6 +1094,7 @@ CHECKS = [
     check_kubeflow_render,
     check_public_ingress_is_bounded,
     check_logger_store_agrees,
+    check_kserve_config_matches_chart,
 ]
 
 

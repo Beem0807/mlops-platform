@@ -19,11 +19,6 @@ spec:
         selector:
           matchLabels:
             argocd.argoproj.io/secret-type: cluster
-        values:
-          # The platform's Route53 domain. InferenceServices are published at
-          # <name>-<namespace>.platform.<domain>, which the existing
-          # *.platform.<domain> ACM wildcard already covers.
-          domainName: '{{index .metadata.annotations "domain-name"}}'
   template:
     metadata:
       name: 'mlops-kserve-{{.nameNormalized}}'
@@ -48,72 +43,43 @@ spec:
           releaseName: kserve
           values: |
             kserve:
+              # ── This chart must NOT render inferenceservice-config ─────────
+              #
+              # That ConfigMap is owned entirely by
+              # gitops/kserve/kserve-config.yaml, which explains why: the
+              # payload-log blob store can only be enabled in its `logger`
+              # key, the chart hardcodes that key with no `storage` field and
+              # offers no value for it, and two ArgoCD Applications cannot
+              # co-own one object - ownership lives in a single-valued
+              # tracking annotation, so they fight rather than merge.
+              #
+              # `inferenceServiceConfig.enabled: false` would be the obvious
+              # way and does nothing: the template is
+              # `enabled | default createSharedResources`, and sprig's
+              # `default` treats `false` as empty, so it returns the default.
+              #
+              # createSharedResources: false is the flag that works, but it
+              # also drops ClusterStorageContainer/default - which fetches the
+              # model into the predictor - and Issuer/selfsigned-issuer, which
+              # the webhook certificates need. Both have their own flags, so
+              # they are re-enabled explicitly below. Diffing the two renders
+              # confirms the ConfigMap is the only resource this removes;
+              # scripts/verify.py asserts the same thing on every run.
+              createSharedResources: false
+
+              certManager:
+                enabled: true
+
+              storagecontainer:
+                enabled: true
+
               controller:
-                # ── The single most consequential setting here ──────────────
-                #
-                # "Standard" is plain Kubernetes: Deployments, Services, HPAs
-                # and Ingresses. An InferenceService is then served by the AWS
-                # Load Balancer Controller the platform already runs, behind
-                # the ACM certificate it already has. No Knative, no Istio, no
-                # second ingress controller, no second certificate authority.
-                #
-                # The chart's default is "Knative", which needs Knative Serving
-                # and an Istio ingress gateway.
-                #
-                # Note the name. In v0.21.0 the enum was renamed:
-                #
-                #   LegacyRawDeployment = "RawDeployment" // deprecated: use Standard
-                #   Standard            = "Standard"
-                #   LegacyServerless    = "Serverless"    // deprecated: use Knative
-                #
-                # "RawDeployment" is still normalised by ParseDeploymentMode so
-                # it would work, but it is the deprecated spelling - most
-                # tutorials still use it.
-                deploymentMode: "Standard"
-
-                gateway:
-                  # Produces hostnames like
-                  # fraud-detection-mlops.platform.<domain> via the
-                  # domainTemplate below, covered by the platform's existing
-                  # *.platform.<domain> ACM wildcard. ExternalDNS picks the
-                  # record up from the generated Ingress.
-                  domain: 'platform.{{ .values.domainName }}'
-
-                  # Escaped so the ApplicationSet's Go templating emits this
-                  # literally. The braces are KServe's own template syntax,
-                  # evaluated by the controller at InferenceService creation -
-                  # not by Helm and not by ArgoCD. Without the backticks,
-                  # goTemplateOptions missingkey=error fails the render on
-                  # `.Name`.
-                  domainTemplate: '{{ `{{ .Name }}-{{ .Namespace }}.{{ .IngressDomain }}` }}'
-
-                  # The scheme KServe writes into status.url, and nothing
-                  # else - it does not configure the ALB.
-                  #
-                  # TLS terminates at the ALB, which reaches the predictor over
-                  # plain http (backend-protocol: HTTP). The listener, the
-                  # redirect and the certificate come from the
-                  # alb.ingress.kubernetes.io/* annotations on the
-                  # InferenceService, which KServe copies onto the Ingress it
-                  # generates - see gitops/fraud-detection/inference-service.yaml.
-                  #
-                  # https, not http, because clients reach it through that
-                  # listener and ssl-redirect sends port 80 to port 443. Keep
-                  # this in step with listen-ports over there: a status.url of
-                  # http:// here would advertise an address that only redirects.
-                  urlScheme: https
-
-                  disableIngressCreation: false
-
-                  ingressGateway:
-                    # Kubernetes Ingress, not Gateway API: the platform's ALB
-                    # controller reconciles Ingress resources, and Gateway API
-                    # would need a GatewayClass it does not provide.
-                    enableGatewayApi: false
-                    # The chart default is "istio". Pointing this at the
-                    # platform's ingress class is what actually routes an
-                    # InferenceService through the ALB.
-                    className: alb
+                # Placement only, now. `deploymentMode` and the whole
+                # `gateway:` block used to live here and were moved to
+                # gitops/kserve/kserve-config.yaml with their commentary -
+                # every one of them produced a key of inferenceservice-config
+                # and nothing else, so leaving them here would have been a
+                # value that silently stopped taking effect.
 
                 # Controller on workload nodes, like every other MLOps
                 # component - not the platform's core nodes.
@@ -125,24 +91,6 @@ spec:
                     operator: Equal
                     value: workload
                     effect: NoSchedule
-      # ── One key of inferenceservice-config belongs to another Application ──
-      #
-      # The `logger` key configures KServe's payload-log blob store, and the
-      # chart hardcodes it with no `storage` field and no values hook. It is
-      # owned instead by gitops/kserve/kserve-logger-store.yaml, which explains
-      # at length why the store cannot be configured on the InferenceService.
-      #
-      # Ignoring the path is not enough on its own, which is why
-      # RespectIgnoreDifferences is set below: without it a sync triggered for
-      # any other reason still SENDS the chart's `logger` value and reverts the
-      # patch, so payload logging would break at an unrelated commit.
-      ignoreDifferences:
-        - group: ""
-          kind: ConfigMap
-          name: inferenceservice-config
-          namespace: mlops-system
-          jsonPointers:
-            - /data/logger
       destination:
         server: '{{.server}}'
         namespace: mlops-system
@@ -151,5 +99,4 @@ spec:
           prune: true
           selfHeal: true
         syncOptions:
-          - RespectIgnoreDifferences=true
           - ServerSideApply=true

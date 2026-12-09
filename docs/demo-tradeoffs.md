@@ -264,9 +264,10 @@ does *not* supply the store — `agent_injector.go` reads `storagePath` from the
 controller's `ag.loggerConfig`, so `logger.storage`, `logger.batchSize` and
 `logger.batchInterval` on an InferenceService are accepted by the CRD and
 ignored. Those live in the cluster-wide `logger` key of
-`inferenceservice-config`, patched by
-`gitops/kserve/kserve-logger-store.yaml`, and the chart offers no value for
-them.
+`inferenceservice-config`, which `gitops/kserve/kserve-config.yaml` owns in
+full - the chart offers no value for them, and it has to be the whole
+ConfigMap rather than a patch because two ArgoCD Applications cannot co-own
+one object.
 
 This was not a theoretical gap. `batchSize: 100` and `batchInterval: 60s` sat
 on the InferenceService doing nothing while the agent discarded every batch:

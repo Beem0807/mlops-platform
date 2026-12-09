@@ -658,7 +658,7 @@ logger:
 ```
 
 ```json
-// gitops/kserve/kserve-logger-store.yaml - whether a store exists, and how
+// gitops/kserve/kserve-config.yaml - whether a store exists, and how
 "storage": { "path": "payloads", "parameters": { "format": "parquet" } },
 "batchSize": 100,
 "batchInterval": "60s"

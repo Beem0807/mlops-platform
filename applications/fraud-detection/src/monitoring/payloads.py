@@ -27,7 +27,7 @@ Object keys look like
 The `payloads` segment is not ours and not a convention: it is the
 `storage.path` from the cluster-wide logger config, which KServe appends after
 the component and which has to be non-empty for the blob store to be
-constructed at all. See gitops/kserve/kserve-logger-store.yaml. The listing
+constructed at all. See gitops/kserve/kserve-config.yaml. The listing
 below is recursive, so the depth does not matter to this module - but a reader
 comparing a real key against this docstring should know where it comes from.
 
