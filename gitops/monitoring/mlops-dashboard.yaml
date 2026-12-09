@@ -52,36 +52,37 @@ spec:
                     grafana_dashboard: "1"
                     app.kubernetes.io/part-of: mlops-platform
                 data:
+                  # ── Everything below is one JSON STRING ──────────────────
+                  #
+                  # A `#` line inside this block is not a comment - it is part
+                  # of the value, and it makes the JSON invalid. Grafana's
+                  # sidecar then refuses the ConfigMap and the dashboard simply
+                  # does not appear: no sync failure, no CrashLoop, nothing in
+                  # `kubectl get cm` to look at. That happened, which is why
+                  # scripts/verify.py now parses this block on every run.
+                  #
+                  # Put commentary at THIS level, outside the scalar.
+                  #
+                  # ── Why every fraud_ expression is wrapped in max() ───────
+                  #
+                  # The exporter is a 1-replica Deployment scraped by a
+                  # PodMonitor, so there is one series per POD - and during any
+                  # pod replacement there are briefly two, which draws every
+                  # panel twice.
+                  #
+                  # A ServiceMonitor does not fix this, worth saying because it
+                  # is the obvious guess: the Prometheus Operator creates one
+                  # scrape target per ENDPOINT behind a Service - per pod IP -
+                  # not one per Service. The exporter has no Service at all.
+                  #
+                  # The alert rules in mlops-alerts.yaml needed the same
+                  # treatment for a sharper reason: with `on() group_left()`
+                  # two series a side is a many-to-many match, which Prometheus
+                  # refuses to evaluate, so the rule errored and the alert was
+                  # absent rather than duplicated.
                   fraud-detection.json: |
                     {
                       "uid": "mlops-fraud-detection",
-                      # ── Why every fraud_ expression is wrapped in max() ──
-                      #
-                      # The exporter is a 1-replica Deployment scraped by a
-                      # PodMonitor, so there is one series per POD - and during
-                      # any pod replacement there are briefly two. A bare
-                      # `fraud_amount_drift_score` then draws two lines for one
-                      # value until the old series goes stale (5m) and ages out
-                      # of the lookback.
-                      #
-                      # A ServiceMonitor does not fix this and is worth saying
-                      # so: the Prometheus Operator creates one scrape target
-                      # per ENDPOINT behind a Service - that is, per pod IP -
-                      # not one per Service. Two pods behind a Service give two
-                      # targets and two series, exactly as here. The exporter
-                      # has no Service at all.
-                      #
-                      # max() rather than avg() or min(): these are
-                      # single-valued gauges, so the aggregator only decides
-                      # which of two overlapping pods wins for a few minutes,
-                      # and max() is the conventional way to say "collapse
-                      # duplicates" without claiming the two are comparable.
-                      #
-                      # NOTE the alert expressions in mlops-alerts.yaml are
-                      # still bare, so /alerts can briefly show two pending
-                      # alerts for one condition during a rollout. Changing a
-                      # rule needs `promtool check rules` to validate it, which
-                      # is not wired into CI yet.
                       "title": "MLOps - Fraud Detection",
                       "tags": [
                         "mlops",

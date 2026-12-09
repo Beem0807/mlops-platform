@@ -69,7 +69,12 @@ spec:
                         # number. This separates them. Without it, a wedged
                         # exporter reads as a healthy model indefinitely.
                         - alert: FraudDriftReportStale
-                          expr: time() - fraud_drift_last_success_timestamp_seconds > 3600
+                          # max() for the same reason as
+                          # FraudTransactionAmountDrift below, though this one
+                          # degrades more gently: no vector matching, so two
+                          # pods give two identical alerts rather than an
+                          # evaluation error.
+                          expr: time() - max(fraud_drift_last_success_timestamp_seconds) > 3600
                           for: 10m
                           labels:
                             severity: warning
@@ -94,6 +99,12 @@ spec:
 
                         # Distinct from stale: nothing is scraping it at all.
                         - alert: FraudDriftExporterAbsent
+                          # Deliberately NOT wrapped in max(), unlike the
+                          # rules around it. absent() asks whether the series
+                          # exists at all, and two of them is still "exists" -
+                          # duplicates cannot affect the answer. Wrapping it
+                          # would add a layer that changes nothing and invite
+                          # the reader to wonder what it guards against.
                           expr: absent(fraud_drift_threshold)
                           for: 15m
                           labels:
@@ -117,7 +128,36 @@ spec:
                         # "V14 drifted" cannot be acted on. This fires on the
                         # one a human can investigate.
                         - alert: FraudTransactionAmountDrift
-                          expr: fraud_amount_drift_score > on() group_left() fraud_drift_threshold
+                          # max() on BOTH sides, and this is a correctness
+                          # fix rather than tidiness.
+                          #
+                          # The exporter is scraped per POD, so during any
+                          # restart there are briefly two series. The previous
+                          # expression was
+                          #
+                          #   fraud_amount_drift_score
+                          #     > on() group_left() fraud_drift_threshold
+                          #
+                          # and `on()` matches everything into the empty label
+                          # group, so two series a side gives two candidates
+                          # for one group and Prometheus REFUSES to evaluate:
+                          #
+                          #   found duplicate series for the match group {} on
+                          #   the right hand-side of the operation [...]
+                          #   many-to-many matching not allowed: matching
+                          #   labels must be unique on one side
+                          #
+                          # A rule that errors is not evaluated, so the alert
+                          # was absent for the duration - it failed OPEN, and
+                          # silently, exactly while someone was restarting the
+                          # thing it watches.
+                          #
+                          # Aggregating both sides collapses each to a single
+                          # label-free series, which match on the empty label
+                          # set without needing on()/group_left at all.
+                          # Verified against live data with two pods present:
+                          # one row, value 1.27.
+                          expr: max(fraud_amount_drift_score) > max(fraud_drift_threshold)
                           for: 30m
                           labels:
                             severity: warning
@@ -139,7 +179,10 @@ spec:
                         # an upstream feature pipeline changed, which is a
                         # different investigation from Amount moving.
                         - alert: FraudDatasetDrift
-                          expr: fraud_dataset_drifted == 1
+                          # max(): one pod reporting drift is drift. Without
+                          # it, a restart produces two identical alerts for one
+                          # condition.
+                          expr: max(fraud_dataset_drifted) == 1
                           for: 30m
                           labels:
                             severity: warning

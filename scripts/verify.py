@@ -1184,6 +1184,70 @@ def check_image_imports_are_installed() -> None:
     )
 
 
+def check_embedded_json_parses() -> None:
+    """ConfigMap values that are JSON strings are still JSON.
+
+    A Grafana dashboard is a JSON document carried inside a YAML block scalar
+    inside a Helm value inside an ApplicationSet. Four layers, and only the
+    outer three are checked by anything: yamllint reads the YAML, ArgoCD
+    renders the Helm, the API server accepts the ConfigMap. The innermost layer
+    is an opaque string to all of them.
+
+    So a `#` line added inside that scalar - which looks exactly like the YAML
+    comments a few lines above it, and is not one - makes the JSON invalid
+    while everything else stays green. Grafana's sidecar refuses the ConfigMap
+    and the dashboard simply does not appear. No sync failure, no CrashLoop,
+    nothing in `kubectl get cm` that looks wrong. That is precisely what
+    happened, and it was found by a human noticing an absence.
+
+    Checks every `*.json` key of every ConfigMap this repository renders, so a
+    second dashboard or a provisioning file is covered without editing this.
+    """
+    import json as _json
+
+    problems: list[str] = []
+    checked = 0
+    for path in sorted((ROOT / "gitops").rglob("*.yaml")):
+        text = path.read_text()
+        if "kind: ConfigMap" not in text:
+            continue
+        try:
+            doc = yaml_load(path)
+            values = doc["spec"]["template"]["spec"]["source"]["helm"]["values"]
+        except (KeyError, TypeError):
+            continue
+        try:
+            rendered = __import__("yaml").safe_load(
+                re.sub(r"\{\{.*?\}\}", "PLACEHOLDER", values)
+            )
+        except Exception as error:  # noqa: BLE001 - report, do not raise
+            problems.append(f"{path.name}: helm values are not YAML ({error})")
+            continue
+        for resource in (rendered or {}).get("resources", []) or []:
+            if not isinstance(resource, dict) or resource.get("kind") != "ConfigMap":
+                continue
+            for key, body in (resource.get("data") or {}).items():
+                if not key.endswith(".json"):
+                    continue
+                checked += 1
+                try:
+                    _json.loads(body)
+                except _json.JSONDecodeError as error:
+                    problems.append(
+                        f"{path.name}: data.{key} is not valid JSON "
+                        f"(line {error.lineno}: {error.msg})"
+                    )
+
+    if not checked:
+        record(SKIP, "embedded JSON parses", "no .json ConfigMap keys found")
+        return
+    record(
+        FAIL if problems else PASS,
+        f"embedded JSON parses ({checked} document(s))",
+        "; ".join(problems),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -1200,6 +1264,7 @@ CHECKS = [
     check_pipeline_flags_accepted,
     check_dockerfile_copies_exist,
     check_image_imports_are_installed,
+    check_embedded_json_parses,
     check_markdown_links,
     check_readme_test_counts,
     check_readme_sync_waves,
