@@ -283,3 +283,112 @@ class TestWindowSelection:
         now = datetime.now(timezone.utc)
         got = recent_log_uris(f"s3://{self.BASE}", 6, fs=self.FakeFS(self._entries(now)))
         assert all(u.startswith("s3://") for u in got)
+
+
+class TestWhyARecordWasSkipped:
+    """Health checks are not malformed payloads, and the log has to say so.
+
+    Everything the agent proxies is logged, including the load balancer's
+    health check - a GET with no body every 30 seconds. In one six-hour window
+    that was 568 of 609 request records. The old code counted them all as
+    "undecodable" and warned once per cycle, so the warning fired on entirely
+    healthy operation and a genuinely malformed payload was one line among
+    hundreds of health checks.
+    """
+
+    def _reasons(self, payload):
+        from collections import Counter
+
+        from monitoring.payloads import _decode_one
+
+        counter: Counter = Counter()
+        if isinstance(payload, str):
+            encoded = payload
+        else:
+            encoded = base64.standard_b64encode(json.dumps(payload).encode()).decode()
+        _decode_one(encoded, list(FEATURES), counter)
+        return counter
+
+    def test_an_empty_body_is_not_inference(self):
+        """What a GET /v1/models/<name> leaves in the `bytes` column."""
+        from monitoring.payloads import NOT_INFERENCE
+
+        reasons = self._reasons("")
+        assert set(reasons) <= set(NOT_INFERENCE), reasons
+
+    def test_a_non_base64_body_is_not_inference(self):
+        from monitoring.payloads import NOT_INFERENCE
+
+        # `None` stringified by `.astype(str)`, length not a multiple of four.
+        reasons = self._reasons("None")
+        assert set(reasons) <= set(NOT_INFERENCE), reasons
+
+    def test_json_that_is_not_an_object(self):
+        assert self._reasons([1, 2, 3])["not_an_object"] == 1
+
+    def test_an_object_without_instances(self):
+        assert self._reasons({"ping": True})["no_instances"] == 1
+
+    def test_instances_missing_features_is_MALFORMED(self):
+        """The one that should still wake someone.
+
+        A request shaped like inference whose rows lack the model's features
+        is a producer sending the wrong thing - not traffic to ignore.
+        """
+        from monitoring.payloads import MALFORMED
+
+        reasons = self._reasons({"instances": [{"V1": 1.0, "V2": 2.0}]})
+        assert reasons[MALFORMED] == 1
+
+    def test_the_two_categories_do_not_overlap(self):
+        from monitoring.payloads import MALFORMED, NOT_INFERENCE
+
+        assert MALFORMED not in NOT_INFERENCE
+
+
+class TestTheLogSeparatesNoiseFromProblems:
+    def test_health_checks_are_info_not_warning(self, kserve_log_parquet, caplog):
+        """A corpus that is mostly health checks must not warn.
+
+        This is the whole point: before, every cycle produced a WARNING on
+        healthy operation, which is how a warning stops being read.
+        """
+        payloads = [{"ping": True}] * 20 + [{"instances": instances(5)}]
+        path = kserve_log_parquet(payloads)
+        with caplog.at_level("INFO"):
+            load_logs([path], list(FEATURES))
+
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert not warnings, [r.getMessage() for r in warnings]
+        assert any("non-inference" in r.getMessage() for r in caplog.records)
+
+    def test_a_malformed_payload_warns_and_is_counted_alone(
+        self, kserve_log_parquet, caplog
+    ):
+        """One bad payload among twenty health checks reports as one, not 21.
+
+        The number in the warning is the number someone acts on, so the health
+        checks must not inflate it.
+        """
+        payloads = (
+            [{"ping": True}] * 20
+            + [{"instances": [{"V1": 1.0}]}]
+            + [{"instances": instances(5)}]
+        )
+        path = kserve_log_parquet(payloads)
+        with caplog.at_level("INFO"):
+            load_logs([path], list(FEATURES))
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1, warnings
+        assert "1 MALFORMED" in warnings[0], warnings[0]
+        assert "unusable_instances=1" in warnings[0], warnings[0]
+
+    def test_a_clean_corpus_says_nothing(self, kserve_log_parquet, caplog):
+        path = kserve_log_parquet([{"instances": instances(5)}])
+        with caplog.at_level("INFO"):
+            load_logs([path], list(FEATURES))
+        assert not [
+            r for r in caplog.records
+            if "non-inference" in r.getMessage() or "MALFORMED" in r.getMessage()
+        ]

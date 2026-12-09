@@ -44,6 +44,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+from collections import Counter
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,7 +64,18 @@ class PayloadError(Exception):
     """The logs could not be turned into a feature frame."""
 
 
-def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
+# Why a record was unusable. The first four mean "this was never an inference
+# request" and are overwhelmingly the load balancer's health check, which the
+# agent proxies and therefore logs like any other traffic. The last means a
+# request that LOOKED like inference and was not usable, which is the only one
+# worth waking anyone for.
+NOT_INFERENCE = ("no_body", "not_json", "not_an_object", "no_instances")
+MALFORMED = "unusable_instances"
+
+
+def _decode_one(
+    encoded: str, features: list[str], reasons: Counter | None = None
+) -> list[list[float]]:
     """Base64 -> JSON -> list of instance rows, in `features` order.
 
     `features` is required rather than optional because a named payload has to
@@ -74,19 +86,38 @@ def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
     Returns [] rather than raising for a single unusable record. One malformed
     payload out of thousands must not take down a drift run; the count of
     skipped records is reported by the caller instead.
+
+    `reasons` is an optional Counter that records WHY each record was
+    unusable. It exists because the bare count was useless: in a six-hour
+    window this saw 609 request records, skipped 568 of them, and warned about
+    it every cycle. All 568 were health checks - one every ~38 seconds, which
+    is the ALB's 30s default - so the warning fired on entirely healthy
+    operation, and a genuinely malformed payload would have been invisible
+    among them.
     """
+
+    def _skip(reason: str) -> list[list[float]]:
+        if reasons is not None:
+            reasons[reason] += 1
+        return []
+
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
-        return []
+        # Includes the empty and `None`-stringified bodies a GET produces,
+        # whose length is not a multiple of four.
+        return _skip("no_body")
 
     try:
         body = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return []
+        # A body that decoded but is not JSON - an empty health-check body
+        # lands here rather than above when it is logged as a zero-length
+        # string rather than as null.
+        return _skip("not_json")
 
     if not isinstance(body, dict):
-        return []
+        return _skip("not_an_object")
 
     # KServe v1 protocol, which is what the sklearn runtime serves.
     instances = body.get("instances")
@@ -111,7 +142,7 @@ def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
             for group in instances:
                 for row in group:
                     if not set(features).issubset(row):
-                        return []
+                        return _skip(MALFORMED)
                     rows.append([row[name] for name in features])
             return rows
 
@@ -136,10 +167,11 @@ def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
             rows: list[list[float]] = []
             for row in instances:
                 if not set(features).issubset(row):
-                    return []
+                    return _skip(MALFORMED)
                 rows.append([row[name] for name in features])
             return rows
-        return []
+        # `instances` was present but no branch recognised its shape.
+        return _skip(MALFORMED)
 
     # v2 / Open Inference Protocol, in case the runtime is switched later.
     inputs = body.get("inputs")
@@ -150,7 +182,8 @@ def _decode_one(encoded: str, features: list[str]) -> list[list[float]]:
             width = int(shape[1])
             if width > 0 and len(data) % width == 0:
                 return [data[i : i + width] for i in range(0, len(data), width)]
-    return []
+        return _skip(MALFORMED)
+    return _skip("no_instances")
 
 
 def load_logs(paths: list[str | Path], features: list[str]) -> pd.DataFrame:
@@ -190,16 +223,43 @@ def load_logs(paths: list[str | Path], features: list[str]) -> pd.DataFrame:
         )
 
     rows: list[list[float]] = []
-    skipped = 0
+    reasons: Counter = Counter()
     for encoded in requests["bytes"].astype(str):
-        decoded = _decode_one(encoded, features)
+        decoded = _decode_one(encoded, features, reasons)
         if not decoded:
-            skipped += 1
             continue
         rows.extend(decoded)
 
-    if skipped:
-        LOG.warning("skipped %d undecodable payload record(s)", skipped)
+    # ── Reporting, split by whether anyone should care ──────────────────────
+    #
+    # Everything the agent proxies is logged, including the load balancer's
+    # health check - a GET with no body, arriving every 30 seconds. In a
+    # six-hour window that was 568 of 609 request records, so the old single
+    # warning fired on completely healthy operation and said "undecodable",
+    # which is true and useless. A real malformed payload was one line among
+    # hundreds of health checks.
+    #
+    # Now the two are counted apart: non-inference traffic is expected and
+    # logged at INFO, a malformed inference payload is not and keeps the
+    # WARNING. The breakdown is included because which bucket health checks
+    # fall into depends on whether KServe logs an absent body as an empty
+    # string or as null, and that is worth seeing rather than assuming.
+    ignored = sum(reasons[name] for name in NOT_INFERENCE)
+    malformed = reasons[MALFORMED]
+    detail = ", ".join(f"{name}={count}" for name, count in sorted(reasons.items()) if count)
+
+    if ignored:
+        LOG.info(
+            "ignored %d non-inference request record(s) of %d - health checks "
+            "traverse the logging agent like any other request (%s)",
+            ignored, len(requests), detail,
+        )
+    if malformed:
+        LOG.warning(
+            "skipped %d MALFORMED inference payload(s) of %d - these looked "
+            "like inference and were not usable (%s)",
+            malformed, len(requests), detail,
+        )
 
     if not rows:
         raise PayloadError(

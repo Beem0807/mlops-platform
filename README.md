@@ -224,13 +224,13 @@ pipelines/
                                 runnable from its UI in one click. The compiled
                                 YAML is a build artifact and is gitignored
 
-tests/                          pytest suite - 387 tests, no network, no AWS
+tests/                          pytest suite - 396 tests, no network, no AWS
   conftest.py                   sys.path = the images' PYTHONPATH, so a test
                                 imports exactly what a container imports
   test_events.py                the SQS trust boundary (26)
   test_publish_model.py         registry version -> servable prefix (28)
   test_preprocessing.py         validation gate + preprocessing (27)
-  test_payloads.py              KServe payload-log decode (27)
+  test_payloads.py              KServe payload-log decode (36)
   test_github_auth.py           App JWT, verified cryptographically (24)
   test_schema.py                the dataset contract (19)
   test_drift.py                 drift detection (17)
