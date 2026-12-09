@@ -265,6 +265,8 @@ scripts/
   image-source-sha.py           Reads IMAGE_SOURCE_SHA back out of an ECR
                                 image, so provenance comes from the artifact
   drift-fixture.py              Perturbs REAL rows to drive a drift demo
+  README.md                     How to run each of the above, what it needs,
+                                and why it exists -> scripts/README.md
 
 .github/workflows/
   ci.yml                        Tests and repo invariants. The only workflow

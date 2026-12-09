@@ -57,7 +57,7 @@ spec:
           # comparison against the wrong baseline still yields a plausible
           # number. See docs/model-promotion.md.
           monitoringVersion: '@sha256:33358e1ca82f456cfd2f8e531e84b7602813007bcc58944fa8c9518569a5a346'
-          referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/2/training-data.parquet'
+          referenceData: 's3://nabeem-fraud-detection-artifacts/reference/fraud-detection/1/training-data.parquet'
 
           # ── Where production traffic is read from ────────────────────────
           #
