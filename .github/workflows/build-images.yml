@@ -50,7 +50,21 @@ env:
   APP_DIR: applications/fraud-detection
 
 jobs:
+  # ── The gate ────────────────────────────────────────────────────────────────
+  #
+  # Before this existed, this workflow and ci.yml were independent `on: push`
+  # triggers racing each other, so a commit that failed a repo invariant or a
+  # test still built an image, pushed it to ECR and COMMITTED the digest pin.
+  # The pin is the part that matters: a bad image becomes the one train.yml
+  # resolves, and the red X sits beside a green build rather than instead of it.
+  #
+  # Runs on GitHub-hosted runners, so the gate still works when the cluster or
+  # the ARC runners are broken - which is when shipping an image matters most.
+  gate:
+    uses: ./.github/workflows/validate.yml
+
   build:
+    needs: gate
     runs-on: platform-runners
     steps:
       - uses: actions/checkout@v5

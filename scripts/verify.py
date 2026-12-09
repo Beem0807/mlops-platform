@@ -334,7 +334,17 @@ def check_self_hosted_tools() -> None:
     }
     problems = []
     for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
-        text = path.read_text()
+        # Full-line comments stripped FIRST, and the gate below is why. The
+        # marker patterns were already comment-proofed; the `platform-runners`
+        # test was not, so validate.yml - every job of which runs on
+        # ubuntu-latest - was flagged for a sentence explaining why it must
+        # never run on platform-runners. A check that reads its own
+        # documentation as configuration has done this once already in this
+        # file; see check_public_ingress_is_bounded.
+        text = "\n".join(
+            line for line in path.read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
         if "platform-runners" not in text:
             continue
         for tool, marker in needs_install.items():

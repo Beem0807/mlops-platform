@@ -4,10 +4,11 @@ Four workflows. One validates and needs nothing to exist; three deploy something
 
 | Workflow | Triggers on a push to `main` touching | Trains? | Runner |
 |----------|---------------------------------------|---------|--------|
+| `validate.yml` | nothing — called by the four below | no | GitHub-hosted |
 | `ci.yml` | anything (and every pull request) | no | GitHub-hosted |
-| `build-images.yml` | `src/**`, `requirements/**`, `docker/**` | no | self-hosted |
-| `pipeline.yml` | `pipelines/fraud_detection.py` | no | self-hosted |
-| `train.yml` | `data/raw/*.dvc` | **yes** | self-hosted |
+| `build-images.yml` | `src/**`, `requirements/**`, `docker/**` — **after `validate.yml` passes** | no | self-hosted |
+| `pipeline.yml` | `pipelines/fraud_detection.py` — **after `validate.yml` passes** | no | self-hosted |
+| `train.yml` | `data/raw/*.dvc` — **after `validate.yml` passes** | **yes** | self-hosted |
 
 **A new dataset trains. A code change builds. A DAG change registers. Nothing else happens by itself.** Starting a run deliberately is [docs/running-the-pipeline.md](../docs/running-the-pipeline.md).
 
@@ -39,6 +40,53 @@ Installs [`requirements/test.txt`](../applications/fraud-detection/requirements/
 The job then runs `verify.py --only readme_test_counts`. That one check cannot live in the `verify` job: counting tests means collecting them, collecting imports every test module, and that needs the test requirements the fast job deliberately does not install — so it skips there and is enforced here.
 
 Split into two jobs so a broken invariant reports in seconds rather than after a 400 MB install.
+
+### The gate
+
+`build-images.yml`, `pipeline.yml` and `train.yml` each open with
+
+```yaml
+jobs:
+  gate:
+    uses: ./.github/workflows/validate.yml
+  <real job>:
+    needs: gate
+```
+
+Before that edge existed all four workflows were independent `on: push`
+triggers racing each other, so a commit that failed an invariant or a test
+still built an image, **pushed it to ECR and committed the digest pin** — and
+that pin is what `train.yml` then resolves. The red X appeared beside a green
+build rather than instead of it.
+
+`workflow_run` is the obvious mechanism and the wrong one here. It runs in the
+default-branch context, so `github.sha` is main's tip rather than the
+triggering commit — and this repository's provenance chain (`IMAGE_SOURCE_SHA`
+baked into the image, read back by `image-source-sha.py`, with `train.yml`
+refusing when the pinned image does not contain the commit being tagged) is
+built on that SHA being right. Path filters also do not apply to it, which
+would cost `train.yml` the `data/raw/*.dvc` filter that makes "new data
+retrains, new code does not" true.
+
+The cost of a `needs:` edge instead is that a push touching `src/**` validates
+twice, once as `ci.yml` and once as the gate. That is about a minute on a
+hosted runner.
+
+Two properties worth keeping:
+
+- **the gate runs on GitHub-hosted runners.** If it used `platform-runners`, a
+  broken ARC deployment would block `build-images.yml` — which is how the fix
+  for a broken ARC deployment ships.
+- **`validate.yml` carries no `concurrency` block.** `ci.yml` cancels
+  superseded runs of itself; were that inherited, a caller's gate and a
+  standalone `ci.yml` run would cancel each other, and a cancelled gate fails
+  the job that needed it.
+
+One operational consequence to know: `train.yml` is triggered by the ingestion
+worker's own commit, so a broken invariant now means **new data does not
+train** rather than training against a repository whose invariants are broken.
+That is the right direction to fail and a quiet one — the queue drains, the
+commit lands, and no run appears.
 
 ### Why the checks are a script, not workflow steps
 

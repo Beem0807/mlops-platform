@@ -1,0 +1,149 @@
+# The validation every other workflow waits for.
+#
+# Extracted from ci.yml so the three workflows that DO something - build an
+# image, register a DAG, submit a training run - can depend on it. Before this
+# existed they were independent `on: push` triggers racing ci.yml, so a commit
+# that broke a repo invariant still pushed an image to ECR and still trained a
+# model; the red X appeared beside a green build rather than instead of it.
+#
+# ── Why a reusable workflow and not `workflow_run` ──────────────────────────
+#
+# `workflow_run` is the trigger that fires when another workflow finishes, and
+# it is the obvious answer here. It is the wrong one:
+#
+#   - it runs in the DEFAULT BRANCH context, with github.sha pointing at main's
+#     tip rather than the commit that triggered the original run. This
+#     repository's whole provenance chain - IMAGE_SOURCE_SHA baked into the
+#     image, image-source-sha.py reading it back, train.yml refusing when the
+#     pinned image does not contain the commit being tagged - depends on that
+#     SHA being the right one.
+#   - path filters do not apply to it, so build-images.yml would fire on every
+#     CI completion and train.yml would lose the `data/raw/*.dvc` filter that
+#     makes "new data retrains, new code does not" true.
+#
+# A `needs:` edge on a called workflow keeps triggers, path filters and SHA
+# semantics exactly as they were. The cost is that a push touching src/** runs
+# this twice - once as ci.yml, once as build-images.yml's gate - which is a
+# minute on a GitHub-hosted runner against a guarantee worth having.
+#
+# ── No concurrency block here, deliberately ─────────────────────────────────
+#
+# ci.yml cancels superseded runs of itself. If that block were inherited here,
+# two runs of this workflow in the same group - the standalone ci.yml one and
+# a caller's gate - would cancel each other, and a cancelled gate fails the
+# job that needed it. Cancellation belongs to the caller.
+#
+# ── Runs on GitHub-hosted runners, and must keep doing so ───────────────────
+#
+# The gate must not depend on the cluster. If it ran on `platform-runners`, a
+# broken ARC deployment would block build-images.yml - which is how the fix for
+# a broken ARC deployment ships.
+
+name: validate
+
+on:
+  workflow_call:
+
+# Nothing here talks to AWS or commits. A called workflow cannot exceed its
+# caller's token, and every caller grants at least contents: read.
+permissions:
+  contents: read
+
+jobs:
+  # Fast, and needs only PyYAML. Kept separate from the test job so a broken
+  # invariant is reported in seconds rather than after a 400 MB install.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install kustomize
+        # Not strictly required: verify.py falls back to `kubectl kustomize`,
+        # which is preinstalled on GitHub's runners. Pinning kustomize here
+        # means the check renders with the same tool and version a reader runs
+        # locally. The check covers the one failure mode kustomize itself
+        # hides: a patch whose target matches nothing is silently ignored.
+        run: |
+          set -euo pipefail
+          curl -sS -L -o /tmp/kustomize.tar.gz \
+            https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.0/kustomize_v5.8.0_linux_amd64.tar.gz
+          tar -xzf /tmp/kustomize.tar.gz -C /usr/local/bin kustomize
+          kustomize version
+
+      - name: Repo invariants
+        # Every check here guards a SILENT failure. See .github/CI.md.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'PyYAML==6.0.3' 'kfp==2.18.0'
+          python3 scripts/verify.py
+
+      - name: yamllint
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet yamllint
+          yamllint -c .yamllint.yaml gitops/ kustomize/
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: applications/fraud-detection/requirements/test.txt
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r applications/fraud-detection/requirements/test.txt
+
+      - name: Install the DVC CLI, isolated
+        # dvc[s3] and boto3 cannot co-resolve, which is why the pipeline image
+        # keeps DVC in its own virtualenv. Same trick here: a separate venv,
+        # only its binary on PATH, so the worker integration tests run instead
+        # of skipping.
+        #
+        # Symlink the one binary rather than adding the venv's bin directory.
+        # $GITHUB_PATH entries are PREPENDED, and a venv's bin holds python,
+        # python3 and pip as well as dvc - so putting the directory on PATH
+        # shadows the interpreter setup-python just configured, and the next
+        # step fails with:
+        #
+        #   /tmp/dvcvenv/bin/python3: No module named pytest
+        #
+        # which reads like a missing dependency rather than a PATH problem.
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/dvcvenv
+          /tmp/dvcvenv/bin/python -m pip install --quiet 'dvc[s3]==3.67.1'
+          mkdir -p /tmp/dvcbin
+          ln -s /tmp/dvcvenv/bin/dvc /tmp/dvcbin/dvc
+          echo "/tmp/dvcbin" >> "$GITHUB_PATH"
+
+      - name: Confirm the interpreter was not shadowed
+        # The failure this guards is silent in the other direction too: if the
+        # venv's python wins, pytest runs against the wrong site-packages or
+        # not at all.
+        run: |
+          set -euo pipefail
+          dvc --version
+          python3 -c 'import pytest, sys; print(sys.executable, pytest.__version__)'
+
+      - name: pytest
+        run: python3 -m pytest -q
+
+      - name: README test counts
+        # The verify job cannot run this check. Counting tests means collecting
+        # them, collecting imports every test module, and that needs the test
+        # requirements that job deliberately does not install - so it skips
+        # there and is enforced here, where they exist.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'PyYAML==6.0.3'
+          python3 scripts/verify.py --only readme_test_counts

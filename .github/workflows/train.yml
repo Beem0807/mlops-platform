@@ -72,7 +72,23 @@ env:
   KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
 
 jobs:
+  # ── The gate ────────────────────────────────────────────────────────────────
+  #
+  # Training is the most expensive thing in this repository and the hardest to
+  # take back: a run registers a model version in MLflow, and versions are not
+  # reused. Gating it on validation is cheap by comparison.
+  #
+  # Worth knowing what this changes operationally. This workflow is triggered
+  # by the ingestion worker's own commit to `data/raw/*.dvc`, so a broken
+  # invariant now means NEW DATA DOES NOT TRAIN rather than training against a
+  # repository whose invariants are broken. That is the right direction to
+  # fail, and it is a direction that is silent unless someone watches the
+  # Actions tab - the queue drains, the commit lands, and no run appears.
+  gate:
+    uses: ./.github/workflows/validate.yml
+
   submit:
+    needs: gate
     runs-on: platform-runners
     steps:
       - uses: actions/checkout@v5

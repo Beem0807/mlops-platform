@@ -43,7 +43,17 @@ env:
   KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
 
 jobs:
+  # ── The gate ────────────────────────────────────────────────────────────────
+  #
+  # Registering a DAG that does not compile, or that references a module which
+  # no longer exists, puts a broken pipeline version in the KFP UI for someone
+  # to click. `verify.py` compiles the DAG and checks every flag it passes is
+  # accepted by the step receiving it, which is exactly this failure.
+  gate:
+    uses: ./.github/workflows/validate.yml
+
   register:
+    needs: gate
     runs-on: platform-runners
     steps:
       - uses: actions/checkout@v5
