@@ -882,39 +882,39 @@ def check_public_ingress_is_bounded() -> None:
 
 
 def check_logger_store_agrees() -> None:
-    """Payload logging is configured in TWO files that must agree.
+    """Payload logging has one mandatory field and one agreement to keep.
 
-    `spec.predictor.logger.url` on the InferenceService gives the agent the
-    bucket and prefix. Whether a store exists at all, and in what format, comes
-    from the cluster-wide `logger` key of inferenceservice-config - because
-    agent_injector.go reads storagePath from ag.loggerConfig and never from the
-    isvc. So the two halves of one feature live in two Applications.
+    `spec.predictor.logger.storage` is what switches the blob store on. The
+    agent builds a store only when `--log-store-path` is non-empty, and the
+    injector assigns
 
-    Three ways that breaks silently, all of which leave the InferenceService
-    Ready and predictions correct:
+        loggerConfig.Store = isvc.Spec.Predictor.Logger.Storage
 
-      - the patch disappears, or `storage` is dropped from it: the agent logs
-        "Logger store not configured, cannot store batch" once per flush, in a
-        sidecar nobody tails, and observations/ stays empty
+    UNCONDITIONALLY, unlike the three sibling fields next to it, which are
+    nil-guarded. So an InferenceService with a logger block and no `storage`
+    does not fall back to the cluster-wide config - it overwrites it with nil.
+    Configuring the store in inferenceservice-config therefore looks correct,
+    applies cleanly, and is discarded.
+
+    Three ways this breaks silently, all leaving the endpoint Ready and the
+    predictions correct:
+
+      - `storage` is dropped: the agent logs "Logger store not configured,
+        cannot store batch" once per flush, in a sidecar nobody tails, and
+        observations/ stays empty
       - the format stops being parquet: objects are written as .json and
-        payloads.py skips every one of them, because it filters on
+        payloads.py skips every one, because it filters on
         `.endswith(".parquet")`
-      - the isvc's url moves to a different bucket or prefix: the exporter's
-        PAYLOAD_LOGS still points at the old one and reports no data
+      - `logger.url` and the exporter's PAYLOAD_LOGS drift apart: the agent
+        writes one prefix and the exporter reads another
 
-    None of them is a sync failure, so none is visible anywhere except in a
-    drift panel that reads No data.
+    None is a sync failure, so none is visible anywhere except a drift panel
+    reading No data.
     """
-    isvc = (ROOT / "gitops" / "fraud-detection" / "inference-service.yaml").read_text()
-    patch = ROOT / "gitops" / "kserve" / "kserve-config.yaml"
+    isvc_path = ROOT / "gitops" / "fraud-detection" / "inference-service.yaml"
+    isvc = isvc_path.read_text()
     exporter = (ROOT / "gitops" / "fraud-detection" / "drift-exporter.yaml").read_text()
     problems: list[str] = []
-
-    if not patch.exists():
-        record(FAIL, "logger store is configured and agrees", f"{patch.name} is missing")
-        return
-    patch_text = patch.read_text()
-    chart = (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text()
 
     def resolve(text: str, raw: str) -> str | None:
         """Follow `{{ .values.name }}` back to its generator literal.
@@ -928,36 +928,31 @@ def check_logger_store_agrees() -> None:
         reference = re.fullmatch(r"\{\{\s*\.values\.(\w+)\s*\}\}", raw)
         if not reference:
             return raw.rstrip("/")
-        literal = re.search(
-            rf"^\s+{reference.group(1)}:\s*(.+?)\s*$", text, re.M
-        )
+        literal = re.search(rf"^\s+{reference.group(1)}:\s*(.+?)\s*$", text, re.M)
         if not literal:
             return None
         return literal.group(1).strip().strip("'\"").rstrip("/")
 
-    url = re.search(r"logger:\s*\n(?:\s*#.*\n|\s*mode:.*\n)*\s*url:\s*(.+?)\s*$", isvc, re.M)
+    # The logger block, from `logger:` to the first line that dedents out of it.
+    block = re.search(r"^(\s+)logger:\s*$((?:\n(?:\1\s+.*|\s*))*)", isvc, re.M)
+    if not block:
+        record(FAIL, "logger store is configured and agrees", "no logger block on the predictor")
+        return
+    body = block.group(2)
+
+    if not re.search(r"^\s+storage:\s*$", body, re.M):
+        problems.append("the logger block has no `storage`, which overwrites the "
+                        "cluster config with nil and builds no store")
+    if not re.search(r"^\s+path:\s*\S+", body, re.M):
+        problems.append("logger.storage has no `path`, so --log-store-path stays empty")
+    if not re.search(r"^\s+format:\s*parquet\s*$", body, re.M):
+        problems.append("logger.storage.parameters.format is not parquet, which "
+                        "payloads.py requires")
+
+    url = re.search(r"^\s+url:\s*(.+?)\s*$", body, re.M)
     if not url:
         problems.append("no logger.url on the InferenceService")
-    if '"storage"' not in patch_text or '"path"' not in patch_text:
-        problems.append("the patch sets no logger storage.path, so no store is built")
-    if '"format": "parquet"' not in patch_text:
-        problems.append('the patch does not set format parquet, which payloads.py requires')
-    # The chart must not render a competing inferenceservice-config. Two
-    # ArgoCD Applications cannot co-own one object - ownership is a
-    # single-valued tracking annotation - so a chart that renders it again
-    # does not merge, it fights, and payload logging flaps with it.
-    if "createSharedResources: false" not in chart:
-        problems.append("kserve.yaml does not set createSharedResources: false, "
-                        "so the chart renders a competing ConfigMap")
-    # ...and the two resources that flag also removes must be re-enabled, or
-    # the predictor has nothing to fetch its model with.
-    for flag in ("certManager", "storagecontainer"):
-        if f"{flag}:\n                enabled: true" not in chart:
-            problems.append(f"kserve.yaml does not re-enable {flag}, which "
-                            "createSharedResources: false removes")
-
-    # The exporter reads the same prefix the agent writes to.
-    if url:
+    else:
         logged = resolve(isvc, url.group(1))
         found = re.search(
             r"name: PAYLOAD_LOGS\s*\n(?:\s*#.*\n)*\s*value:\s*(.+?)\s*$", exporter, re.M
@@ -976,97 +971,6 @@ def check_logger_store_agrees() -> None:
     record(
         FAIL if problems else PASS,
         "logger store is configured and agrees",
-        "; ".join(problems),
-    )
-
-
-# Keys this platform deliberately owns, so an upstream difference in them is
-# intended rather than drift. Everything else must match the chart exactly.
-KSERVE_CONFIG_OURS = ("deploy", "ingress", "logger")
-
-
-def check_kserve_config_matches_chart() -> None:
-    """gitops/kserve/kserve-config.yaml vendors KServe's whole controller config.
-
-    That is the price of configuring the payload-log store at all: the store
-    lives in one key of inferenceservice-config, the chart hardcodes that key,
-    and two Applications cannot co-own the object. So 16 keys of upstream
-    defaults are now pinned in this repository - including components this
-    platform does not use.
-
-    The failure mode is quiet and slow: a KServe bump changes a default, the
-    vendored copy keeps the old one, and nothing anywhere reports a difference
-    between the chart we deploy and the config we hand it. This check renders
-    the chart at the version kserve.yaml pins and diffs it, so that becomes a
-    failed build.
-
-    Three keys are excluded because we own them on purpose - `deploy` and
-    `ingress` moved here from the chart's values, and `logger` is the reason
-    the file exists. A key appearing or disappearing upstream is still caught,
-    because the key SETS are compared first.
-    """
-    import json
-
-    if not shutil.which("helm"):
-        record(SKIP, "vendored kserve config matches the chart", "helm not available")
-        return
-
-    chart_app = (ROOT / "gitops" / "kserve" / "kserve.yaml").read_text()
-    version = re.search(r"targetRevision:\s*(v[\d.]+)", chart_app)
-    if not version:
-        record(FAIL, "vendored kserve config matches the chart", "no chart version in kserve.yaml")
-        return
-
-    done = subprocess.run(
-        ["helm", "template", "kserve",
-         "oci://ghcr.io/kserve/charts/kserve-resources",
-         "--version", version.group(1), "--namespace", "mlops-system"],
-        capture_output=True, text=True, check=False,
-    )
-    if done.returncode != 0:
-        record(SKIP, "vendored kserve config matches the chart",
-               f"helm template failed: {done.stderr.strip().splitlines()[-1:] or ''}")
-        return
-
-    import yaml as _yaml
-
-    upstream = None
-    for doc in _yaml.safe_load_all(done.stdout):
-        if isinstance(doc, dict) and doc.get("kind") == "ConfigMap" \
-                and doc.get("metadata", {}).get("name") == "inferenceservice-config":
-            upstream = doc["data"]
-    if upstream is None:
-        record(FAIL, "vendored kserve config matches the chart",
-               "the chart rendered no inferenceservice-config")
-        return
-
-    values = _yaml.safe_load(
-        re.sub(r"\{\{.*?\}\}", "PLACEHOLDER",
-               _yaml.safe_load((ROOT / "gitops" / "kserve" / "kserve-config.yaml").read_text())
-               ["spec"]["template"]["spec"]["source"]["helm"]["values"])
-    )
-    ours = values["resources"][0]["data"]
-
-    problems: list[str] = []
-    # `_example` is 633 lines of inline documentation and is deliberately absent.
-    expected = set(upstream) - {"_example"}
-    if set(ours) != expected:
-        for key in sorted(expected - set(ours)):
-            problems.append(f"{key}: upstream has it, we do not")
-        for key in sorted(set(ours) - expected):
-            problems.append(f"{key}: we have it, upstream does not")
-
-    for key in sorted(set(ours) & expected - set(KSERVE_CONFIG_OURS)):
-        try:
-            if json.loads(ours[key]) != json.loads(upstream[key]):
-                problems.append(f"{key}: differs from the chart")
-        except json.JSONDecodeError as error:
-            problems.append(f"{key}: not valid JSON ({error})")
-
-    record(
-        FAIL if problems else PASS,
-        f"vendored kserve config matches the chart ({len(expected)} keys, "
-        f"{len(KSERVE_CONFIG_OURS)} ours)",
         "; ".join(problems),
     )
 
@@ -1094,7 +998,6 @@ CHECKS = [
     check_kubeflow_render,
     check_public_ingress_is_bounded,
     check_logger_store_agrees,
-    check_kserve_config_matches_chart,
 ]
 
 

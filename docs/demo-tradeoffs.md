@@ -258,19 +258,20 @@ logger, which marshals batches to Parquet and uploads them to
 service: `pkg/logger/store.go` in KServe v0.21 supports `s3`, so one was not
 needed.
 
-**It is configured in two files, and only one of them is obvious.** The
-InferenceService's `spec.predictor.logger` supplies the url and the mode. It
-does *not* supply the store — `agent_injector.go` reads `storagePath` from the
-controller's `ag.loggerConfig`, so `logger.storage`, `logger.batchSize` and
-`logger.batchInterval` on an InferenceService are accepted by the CRD and
-ignored. Those live in the cluster-wide `logger` key of
-`inferenceservice-config`, which `gitops/kserve/kserve-config.yaml` owns in
-full - the chart offers no value for them, and it has to be the whole
-ConfigMap rather than a patch because two ArgoCD Applications cannot co-own
-one object.
+**`logger.storage` is mandatory and does not fall back.** The agent builds a
+blob store only when `--log-store-path` is non-empty, and the injector assigns
+`loggerConfig.Store = isvc.Spec.Predictor.Logger.Storage` *unconditionally* —
+unlike `batchSize`, `batchInterval` and `marshallerUrl` beside it, which are
+nil-guarded and do fall back to the cluster-wide `logger` config. So an
+InferenceService with a logger block and no `storage` overwrites the cluster
+value with nil, and configuring the store in `inferenceservice-config` is a
+dead end: it applies, it reads back correctly, and it is discarded.
 
-This was not a theoretical gap. `batchSize: 100` and `batchInterval: 60s` sat
-on the InferenceService doing nothing while the agent discarded every batch:
+That cost two wrong turns before the branch was read — a second ArgoCD
+Application owning one ConfigMap key, which cannot work because ownership is a
+single-valued tracking annotation and two Applications fight over it, and then
+a vendored copy of KServe's entire controller config, which avoids the fight
+and configures nothing. Meanwhile the agent discarded every batch:
 
 ```
 {"severity":"ERROR","caller":"logger/dispatcher.go:55",
@@ -279,10 +280,12 @@ on the InferenceService doing nothing while the agent discarded every batch:
 
 The endpoint was Ready, the predictions were correct, `observations/` was empty
 and the drift panels read `No data`. `scripts/verify.py` now fails the build if
-the two files stop agreeing, because nothing else notices.
+`storage` goes missing, if its format stops being parquet, or if `logger.url`
+and the exporter's `PAYLOAD_LOGS` stop naming the same prefix — because nothing
+else notices any of the three.
 
 **What this costs you.** The logger is not in the request path. It batches —
-`batchSize: 100`, `batchInterval: 60s`, now set where they take effect — so an
+`batchSize: 100`, `batchInterval: 60s` — so an
 upload failure, or a pod killed between batches, loses observations silently. The prediction still succeeds,
 which is the right trade for a serving path, but it means drift analysis works
 on an incomplete sample and narrows its window rather than erroring.

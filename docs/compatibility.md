@@ -600,9 +600,9 @@ batch_size.go             batching by count
 batch_timed.go            batching by interval
 ```
 
-**But the store is NOT configured on the InferenceService, and the fields that
-look like they configure it are ignored.** This cost a working drift pipeline
-and is the least discoverable thing in this document.
+**But `storage` is mandatory, and omitting it does not fall back.** This is the
+least discoverable thing in this document, and reading it wrong cost a working
+drift pipeline twice.
 
 The agent constructs a store only when `--log-store-path` is non-empty:
 
@@ -613,63 +613,67 @@ if logStorePath != nil && *logStorePath != "" {
 }
 ```
 
-and that flag comes from the **controller's** config, never from the isvc:
+That flag comes from `loggerConfig.Store`. There is a cluster-wide default for
+it, in the `logger` key of `inferenceservice-config` — and this is the trap:
 
 ```go
 // pkg/webhook/admission/pod/agent_injector.go
-storagePath := ""
-if ag.loggerConfig.Store != nil {
-    if ag.loggerConfig.Store.Path != nil {
-        storagePath = *ag.loggerConfig.Store.Path
-    }
+if isvc != nil && isvc.Spec.Predictor.Logger != nil {
+    loggerConfig.Store = isvc.Spec.Predictor.Logger.Storage      // unconditional
+    if isvc.Spec.Predictor.Logger.MarshallerURL != nil { ... }    // nil-guarded
+    if isvc.Spec.Predictor.Logger.BatchSize != nil { ... }        // nil-guarded
+    if isvc.Spec.Predictor.Logger.BatchInterval != nil { ... }    // nil-guarded
 }
 ```
 
-`ag.loggerConfig` is the `logger` key of the `inferenceservice-config`
-ConfigMap. Only two settings travel from the InferenceService to the agent, as
-internal pod annotations — `logger-sink-url` and `logger-mode`;
-`pkg/constants/constants.go` defines no others for the logger. `BatchSize`,
-`BatchInterval`, `MarshallerURL` and `Store` are all fields of `LoggerConfig`,
-read from the ConfigMap.
+Compare the first assignment with the three beneath it. `MarshallerURL`,
+`BatchSize` and `BatchInterval` fall back to the ConfigMap when absent from the
+isvc. **`Store` does not** — it is assigned unconditionally, so an
+InferenceService that carries a `logger` block at all and does not declare
+`storage` overwrites the cluster-wide value with `nil`.
 
-So `logger.storage`, `logger.batchSize` and `logger.batchInterval` on an
-InferenceService are valid per the CRD and have no effect. With the chart's
-default `logger` JSON — which has no `storage` key — the agent accepts every
-batch and drops it:
+So configuring the store cluster-wide is a dead end. It applies cleanly, shows
+the right JSON in `kubectl get cm inferenceservice-config -o jsonpath='{.data.logger}'`,
+and is discarded for every InferenceService that logs anything. The symptom is
+the agent accepting batches and dropping them:
 
 ```
 {"severity":"ERROR","caller":"logger/dispatcher.go:55",
  "message":"Logger store not configured, cannot store batch"}
 ```
 
-That line appears in the predictor's `agent` container and nowhere else. The
-InferenceService stays Ready, predictions are correct, `observations/` stays
-empty, and the drift dashboard reads `No data`.
+in the predictor's `agent` container and nowhere else. The InferenceService
+stays Ready, predictions are correct, `observations/` stays empty, and the drift
+dashboard reads `No data`.
 
-`kserve-resources` hardcodes that JSON in
-`files/common/configmap-patch.yaml` and exposes only `agent.image`/`agent.tag`,
-so there is no Helm value for it either. The working configuration is split:
+Two detours are recorded here because both looked correct and neither was. A
+second ArgoCD Application owning just `data.logger` cannot work — ownership
+lives in the single-valued `argocd.argoproj.io/tracking-id` annotation, so two
+Applications fight rather than merge, and `ignoreDifferences` does not help.
+Vendoring the whole ConfigMap does avoid that fight, and it also configures
+nothing, for the reason above. The working configuration is one block:
 
 ```yaml
-# gitops/fraud-detection/inference-service.yaml - bucket and prefix
 logger:
   mode: all              # enum: all | request | response
   url: s3://nabeem-fraud-detection-artifacts/observations
-```
-
-```json
-// gitops/kserve/kserve-config.yaml - whether a store exists, and how
-"storage": { "path": "payloads", "parameters": { "format": "parquet" } },
-"batchSize": 100,
-"batchInterval": "60s"
+  storage:
+    path: payloads
+    parameters:
+      format: parquet
+  batchSize: 100
+  batchInterval: 60s
 ```
 
 `format` is load-bearing: the default is `json`, and `payloads.py` filters on
 `.endswith(".parquet")`, so the wrong format writes objects the consumer skips
 without complaint. `path` only has to be non-empty — its value becomes an extra
-key segment.
+key segment. Both fields are in the v0.21.0 CRD schema
+(`logger.storage: {path, parameters, key, serviceAccountName}`), so neither is
+pruned on apply.
 
 Two details that shape the consumer, both read out of the source rather than
+assumed:Two details that shape the consumer, both read out of the source rather than
 assumed:
 
 **The payload is base64 in one column.** The parquet schema is the `logRecord`

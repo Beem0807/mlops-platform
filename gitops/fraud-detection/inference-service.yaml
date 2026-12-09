@@ -87,8 +87,8 @@ spec:
           #
           # The bucket and prefix come from here. Whether a store exists at
           # all, and whether it writes parquet, comes from
-          # gitops/kserve/kserve-config.yaml - see the logger block below
-          # for why those cannot be set on an InferenceService.
+          # spec.predictor.logger.storage in the predictor below - which is
+          # mandatory, for a reason worth reading before touching it.
           observationsUri: 's3://nabeem-fraud-detection-artifacts/observations'
   template:
     metadata:
@@ -349,37 +349,71 @@ spec:
                     # request rows are what monitoring reads - but responses
                     # cost little and make a prediction traceable to its input.
                     #
-                    # ONLY `mode` and `url` take effect here. That is not a
-                    # style choice - it is the whole shape of this feature in
-                    # v0.21.0, and it is worth knowing before adding a field.
+                    # ── `storage` is what switches payload logging ON ────
                     #
-                    # The agent receives exactly two settings from an
-                    # InferenceService, passed as internal pod annotations
-                    # (pkg/constants/constants.go defines no others for the
-                    # logger): logger-sink-url and logger-mode. Everything else
-                    # the LoggerSpec declares - `storage`, `batchSize`,
-                    # `batchInterval`, `marshallerUrl` - is read by the
-                    # injector from the CONTROLLER's config, not from here:
+                    # Not optional, and not a tuning knob. KServe's agent
+                    # builds a blob store only when `--log-store-path` is
+                    # non-empty (cmd/agent/main.go), and that flag comes from
+                    # `loggerConfig.Store`, which the injector sets like this:
                     #
-                    #   storagePath := ""
-                    #   if ag.loggerConfig.Store != nil { ... }
+                    #   pkg/webhook/admission/pod/agent_injector.go
+                    #     if isvc != nil && isvc.Spec.Predictor.Logger != nil {
+                    #         loggerConfig.Store = isvc.Spec.Predictor.Logger.Storage
+                    #         if ...MarshallerURL != nil { ... }
+                    #         if ...BatchSize    != nil { ... }
+                    #         if ...BatchInterval != nil { ... }
+                    #     }
                     #
-                    # So `batchSize: 100` and `batchInterval: 60s` were set on
-                    # this spec for months and did nothing. They now live in
-                    # gitops/kserve/kserve-config.yaml, which owns the whole
-                    # inferenceservice-config ConfigMap and is where the blob
-                    # store is enabled at all. Without its `logger` key the
-                    # agent accepts every batch and discards it:
+                    # Read the first assignment against the three below it.
+                    # MarshallerURL, BatchSize and BatchInterval are nil-guarded,
+                    # so leaving them out here falls back to the cluster-wide
+                    # `logger` key of inferenceservice-config. `Store` is NOT -
+                    # it is assigned unconditionally. So any InferenceService
+                    # carrying a logger block at all OVERWRITES the cluster's
+                    # storage config with nil unless it declares its own.
                     #
-                    #   "message":"Logger store not configured, cannot store batch"
+                    # The consequence is a one-way trap. Configuring the store
+                    # cluster-wide looks right, applies cleanly, shows the
+                    # correct JSON in `kubectl get cm inferenceservice-config`,
+                    # and is then discarded for every isvc that logs anything.
+                    # It cost this platform a ConfigMap patch, then a vendored
+                    # copy of KServe's entire controller config, before the
+                    # branch above was read.
                     #
-                    # The CRD accepts the fields either way, so nothing warns.
-                    # scripts/verify.py checks that this url and that patch
-                    # still agree on bucket and prefix.
+                    # Without it the agent accepts every batch and drops it,
+                    # once per flush, in the predictor's `agent` container and
+                    # nowhere else:
+                    #
+                    #   {"severity":"ERROR","caller":"logger/dispatcher.go:55",
+                    #    "message":"Logger store not configured, cannot store batch"}
+                    #
+                    # The InferenceService stays Ready, predictions are
+                    # correct, `observations/` stays empty, and the drift
+                    # dashboard reads `No data`.
+                    #
+                    # `path` only has to be non-empty - its value becomes one
+                    # more key segment, after the component:
+                    #
+                    #   observations/<ns>/<isvc>/predictor/payloads/<id>-<type>.parquet
+                    #
+                    # `format` is load-bearing: the default is json, and
+                    # src/monitoring/payloads.py filters on
+                    # `.endswith(".parquet")`, so json writes objects the
+                    # consumer skips in silence.
+                    #
+                    # Batching matters for a different reason: without it every
+                    # inference is one S3 PUT. 100 records or 60 seconds,
+                    # whichever comes first.
                     logger:
                       mode: all
                       # From .values.observationsUri, at the top of this file.
                       url: '{{ .values.observationsUri }}'
+                      storage:
+                        path: payloads
+                        parameters:
+                          format: parquet
+                      batchSize: 100
+                      batchInterval: 60s
 
                     # Serving sits on the default node pool, not the tainted
                     # core pool - that one is for platform control plane
