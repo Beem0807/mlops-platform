@@ -10,10 +10,6 @@ from the EKS platform and would not reconcile without them. What belongs to
 which repository, and the compatibility assumptions that depend on it, are in
 [docs/compatibility.md](docs/compatibility.md).
 
-> **Build status: Phase 1 of 4.** This repository is under active construction.
-> The table at the bottom of this file states exactly what is implemented and
-> what is not. Nothing here has been deployed to a cluster.
-
 ---
 
 ## Stack
@@ -284,6 +280,7 @@ scripts/
                                 pipeline version. Starts no training run
 
 docs/
+  images/                       Screenshots referenced from this README
   running-the-pipeline.md       Starting a training run, and the Kubeflow UI
   model-promotion.md            Why promotion is a reviewed commit, and what it is
   deployment.md                 First deployment, in order, with expected failures
@@ -561,48 +558,7 @@ would be RDS.
 
 ---
 
-## Implementation status
-
-Honest accounting. **Nothing below has been applied to a cluster.** Every
-"validated" claim means static validation, schema validation, or a test run
-locally — never a deployment. Where something was verified by executing it,
-the table says how.
-
-| Area | Status |
-|------|--------|
-| Compatibility verification | **Done** — versions checked against upstream registries, not documentation |
-| Namespaces — `kubeflow`, `mlops-system`, `mlops` at wave -1 | **Done** |
-| Crossplane claims — S3 ×2, ECR ×3, SQS + DLQ, EventBridge | **Done** — 23 resources, field paths validated against the provider CRDs; no hardcoded account ID or region |
-| cert-manager `v1.21.3` | **Done** — 48 resources |
-| PostgreSQL `17.6-alpine` + ESO-generated password | **Done** |
-| MLflow — community chart `1.11.7`, digest-pinned image | **Done** — 9 resources |
-| KServe `v0.21.0` — CRDs + `kserve-resources` + `kserve-runtime-configs`, `Standard` mode | **Done** — 6 CRDs + 22 resources + 14 ClusterServingRuntimes, of which only `kserve-sklearnserver` is selectable |
-| Kubeflow Pipelines `2.18.0` standalone — S3 via IRSA | **Done** — 78 resources, 28/28 render assertions pass against the ArgoCD-equivalent render |
-| NetworkPolicy fence on `kubeflow` | **Declared, not enforced** — default-deny plus 4 allows. Inert until the VPC CNI NetworkPolicy controller is enabled on the cluster (a deliberate two-step change in the platform) |
-| Ingestion — SQS event parsing | **Done** — 16/16 cases pass, including forged events, path traversal, and SNS/S3-notification shapes |
-| Ingestion — worker end to end | **Done** — integration-tested against moto + a real local git repo: valid batch commits, duplicate delivery produces no second commit, schema-invalid batch is deleted without reaching the DLQ |
-| Ingestion — GitHub App token minting | **Done** — 5/5 cases, JWT verified against its public key, `exp` inside GitHub's 600 s ceiling |
-| Ingestion — KEDA ScaledJob, scale-to-zero | **Done** — `scaleOnInFlight: "false"` is load-bearing; the default would start a second Job mid-run |
-| Preprocessing — validate and preprocess | **Done** — run on the committed sample |
-| Dataset fetch by content hash | **Done** — 4/4 cases against moto, including a hash mismatch refusing to proceed |
-| Training — threshold selection, MLflow registration, lineage | **Done** — runs in-image; `registered_model_version` captured so downstream steps key off it |
-| Model publication for serving | **Done** — resolves the logged model's real artifact location from MLflow (rather than reconstructing the UUID path) and copies server-side to `models/<model>/<version>/`. Validates before writing, so a rejected publish leaves the destination empty and the version stays retryable |
-| Drift reference publication | **Done** — immutability enforced: republishing a version refuses |
-| Monitoring — KServe payload-log decode | **Done** — 6/6 cases on parquet written in KServe's exact `logRecord` schema, v1 and v2 protocols |
-| Monitoring — drift detection | **Done** — Amount ×5 detected at 3.29 while the dataset rollup correctly stays false |
-| Monitoring — Prometheus exporter | **Done** — started, scraped, SIGTERM-clean; reference loaded once and cached |
-| Three images | **Done** — all three build; full chain runs in-image to `f1=0.8889`; the DVC CLI is isolated in its own virtualenv because `dvc[s3]` and `boto3` cannot co-resolve |
-| KFP pipeline | **Done** — compiles with the SDK pinned to the deployed 2.18.0; DAG, caching flags and resources verified in the compiled spec |
-| Grafana dashboard + PrometheusRules | **Done** — 8 rules and 15 dashboard expressions all pass `promtool check` |
-| GitHub Actions workflows | **Done** — four of them, documented in [.github/CI.md](.github/CI.md). `ci.yml` (tests plus `scripts/verify.py`; GitHub-hosted, no credentials, so it passes before anything is deployed), and three self-hosted: `build-images.yml` (buildx remote driver against the rootless BuildKit sidecar, OIDC role assumption, per-image change detection, digest pinning, pipeline re-registration), `pipeline.yml` (compile and register a KFP pipeline version on a DAG change — no run submitted) and `train.yml` (compile and submit on a `.dvc` change only). The three deploy triggers are disjoint, so no commit starts two of them |
-| Pipeline registration | **Done** — the DAG is registered in Kubeflow as `fraud-detection-training`, versions named `<commit>-<image digest>` so a version names the pair it runs. Three workflows re-register — `pipeline.yml` on a DAG change, `build-images.yml` only when the **pipeline** image is rebuilt (the ingestion and monitoring digests go into gitops manifests, which the spec never names), `train.yml` on a new dataset (before it submits, so the UI is current if the submit fails). The dataset md5 and commit are compiled in as parameter defaults, so a UI run is one click |
-| Model provenance guards | **Done** — `train.py` refuses to register with `git_sha=unknown`; `submit-run.py` resolves the commit from the checkout and returns `unknown` rather than an ancestor repository's commit; `train.yml` refuses to submit when the pinned image predates the commit the run would be tagged with, reading the commit out of the image itself (`IMAGE_SOURCE_SHA`, baked in at build time) and failing if the committed pin disagrees with it. `git_sha` is compiled in as a literal rather than exposed as a pipeline parameter — identity is fixed at compile time, like the image, so the Kubeflow form cannot falsify it; four gates refuse a spec compiled without one, the first being the compiler itself. MLflow records `git_sha`, `image_source_sha` (what ran) and `lineage_consistent`. See [docs/running-the-pipeline.md](docs/running-the-pipeline.md) |
-| Unit tests | **Done** — 346 tests, run with `pytest`. No network and no AWS: moto for S3/SQS, a real local git repo + DVC remote for the worker, `requests.post` replaced for the GitHub App. The 9 worker tests are marked `slow` and skip cleanly if `git` or `dvc` is absent |
-| Bias/variance measurement | **Done** — training scores both splits and logs `train_*` metrics plus a `*_gap` per metric; `--cv-folds` records mean and spread. See [docs/model-promotion.md](docs/model-promotion.md#bias-and-variance-and-what-is-done-about-it) |
-| InferenceService | **Done** — every field validated against the v0.21.0 CRD schema |
-| Documentation | **Done** — see the table of contents in this README; monitoring has its own reference at [gitops/monitoring/README.md](gitops/monitoring/README.md) |
-
-### Driving a demo without waiting for production traffic
+## Driving a demo without waiting for production traffic
 
 [`scripts/drift-fixture.py`](scripts/drift-fixture.py) perturbs **real rows**
 rather than synthesising transactions, so the relationships between features
@@ -645,7 +601,7 @@ aws s3 cp /tmp/batch-002.csv s3://nabeem-fraud-detection-datasets/raw/batch-002.
   --predict-url https://<isvc>/v1/models/fraud-detection:predict
 ```
 
-### Why there is no `dvc.yaml`
+## Why there is no `dvc.yaml`
 
 DVC's own pipeline feature (`dvc.yaml` stages, `dvc repro`) would be a second
 orchestrator describing the same six steps Kubeflow Pipelines already runs.
@@ -656,13 +612,51 @@ DVC is used for exactly one thing here: **versioning the dataset**. The `.dvc`
 pointer is the version record and the GitOps trigger; `dvc push`/`pull` move
 content. Orchestration is KFP's job.
 
-### What has not been verified, and cannot be here
+## Verified Platform Evidence
 
-| | |
-|---|---|
-| Anything requiring a cluster | No EKS cluster was created. Sync waves, CRD readiness ordering, webhook availability, IRSA token exchange and ALB provisioning are unverified |
-| Anything requiring AWS | Crossplane reconciliation, EventBridge delivery, SQS redrive, S3 lifecycle and the IAM policies were validated as configuration only |
-| Terraform plan/apply | `terraform validate` passes (aws provider `6.73.0`), but no `plan` or `apply` has been run against an account |
-| The GitHub Actions workflows | Never executed. They are syntactically valid and their scripts are tested locally, but no run has happened |
-| End-to-end flow | Each stage is tested in isolation and the contracts between them are checked by schema. The whole loop has never run |
+Deployed to a real EKS cluster and run end to end: images built on self-hosted
+runners inside that cluster, a training pipeline run completed, a model
+registered and promoted, an InferenceService serving it over public HTTPS, and
+drift computed from the payload logs that serving produced.
+
+Screenshots captured from that deployment. Where this is an MVP rather than a
+production design — and what production would need instead — is set out
+deliberately in [docs/demo-tradeoffs.md](docs/demo-tradeoffs.md).
+
+### GitOps - ArgoCD applications Synced / Healthy
+
+![ArgoCD applications](docs/images/argo-apps.png)
+
+### Orchestration - the training DAG in Kubeflow Pipelines
+
+![Kubeflow pipeline graph](docs/images/kf-graph.png)
+
+### Experiment tracking - an MLflow run with its lineage tags
+
+![MLflow run](docs/images/mlflow-run.png)
+
+### Serving - a prediction from the InferenceService
+
+![Predictions](docs/images/predictions.png)
+
+The payload is visible alongside the response: two rows of 29 features, and
+`{"predictions":[1,0]}` - one label per row, matching the `Class` column those
+two rows carry in the dataset.
+
+### Monitoring - no drift
+
+![Drift dashboard, no drift](docs/images/dashboard-undrifted.png)
+
+Unperturbed production traffic (`drift-fixture.py --mode none` - real rows, no
+shift). The Amount score sits below the threshold line and no feature is
+flagged. This is the frame that makes the next one mean something: a detector
+that only ever says yes is not a detector.
+
+### Monitoring - drift detected
+
+![Drift dashboard, drift detected](docs/images/dashboard-drifted.png)
+
+The same dashboard after a deliberate shift. Note which panels move and which
+do not - the two signals are independent on purpose, so one firing while the
+other stays calm is the design working rather than a gap.
 
