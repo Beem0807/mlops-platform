@@ -109,6 +109,62 @@ spec:
                     # (deploymentMode: Standard); repeated here so the intent
                     # survives someone changing the chart default.
                     serving.kserve.io/deploymentMode: Standard
+
+                    # ── ALB configuration, via KServe's own Ingress ──────────
+                    #
+                    # KServe generates the Ingress and copies these annotations
+                    # onto it verbatim - kube_ingress_reconciler.go builds it
+                    # with `Annotations: isvc.Annotations`. There is nowhere
+                    # else to put them: that Ingress is owned by this
+                    # InferenceService, so a hand-written one would be a second
+                    # object fighting the controller, and the generated
+                    # IngressSpec carries only IngressClassName and Rules -
+                    # KServe never writes spec.tls at all.
+                    #
+                    # Without target-type the ALB is never created. The
+                    # controller's default is `instance`, which registers node
+                    # ports; KServe's predictor Service is ClusterIP, so the
+                    # port is 0 and the AWS call is rejected before any load
+                    # balancer exists:
+                    #
+                    #   Warning FailedDeployModel (x18) ingress
+                    #   Failed deploy model due to InvalidParameter: 1
+                    #   validation error(s) found.
+                    #   - minimum field value of 1,
+                    #     CreateTargetGroupInput.Port.
+                    #
+                    # which names neither the annotation nor the Service, and
+                    # leaves `kubectl get ingress` showing two hosts, a healthy
+                    # backend endpoint and an empty ADDRESS. `ip` registers the
+                    # pod IPs directly, which is what a ClusterIP backend
+                    # requires and what the rest of the platform uses.
+                    alb.ingress.kubernetes.io/target-type: ip
+                    alb.ingress.kubernetes.io/scheme: internet-facing
+                    alb.ingress.kubernetes.io/backend-protocol: HTTP
+
+                    # TLS, and a redirect for anyone who types http://.
+                    #
+                    # No certificate-arn is needed: the controller matches the
+                    # hosts in spec.rules against ACM and finds the platform's
+                    # *.platform.<domain> wildcard. Both hosts KServe's
+                    # domainTemplate generates - fraud-detection-mlops and
+                    # fraud-detection-predictor-mlops - are covered by it.
+                    #
+                    # This pair is what gitops/kserve/kserve.yaml's
+                    # `urlScheme: https` describes. The two must agree, or
+                    # status.url advertises a scheme that only redirects.
+                    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+                    alb.ingress.kubernetes.io/ssl-redirect: "443"
+
+                    # The ALB health-checks GET / and expects 200. KServe's
+                    # sklearn server does not serve /, so every target would be
+                    # marked unhealthy and the listener would answer 503 even
+                    # once the ALB exists.
+                    #
+                    # /v1/models/<name> is the v1 protocol's readiness
+                    # endpoint - the same protocolVersion .model pins below -
+                    # and returns {"name":...,"ready":true}.
+                    alb.ingress.kubernetes.io/healthcheck-path: /v1/models/fraud-detection
                 spec:
                   predictor:
                     serviceAccountName: fraud-detection-predictor

@@ -634,7 +634,7 @@ Two ways to use it:
 aws s3 cp /tmp/batch-002.csv s3://nabeem-fraud-detection-datasets/raw/batch-002.csv
 
 # exercise serving -> payload logs -> drift alert
-./scripts/drift-fixture.py --mode amount --predict-url http://<isvc>/v1/models/fraud-detection:predict
+./scripts/drift-fixture.py --mode amount --predict-url https://<isvc>/v1/models/fraud-detection:predict
 ```
 
 ### Why there is no `dvc.yaml`

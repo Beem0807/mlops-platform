@@ -87,10 +87,21 @@ spec:
                   # `.Name`.
                   domainTemplate: '{{ `{{ .Name }}-{{ .Namespace }}.{{ .IngressDomain }}` }}'
 
-                  # TLS terminates at the ALB, so the cluster-internal scheme
-                  # is plain http. The ALB annotations on the InferenceService
-                  # handle the https listener and the redirect.
-                  urlScheme: http
+                  # The scheme KServe writes into status.url, and nothing
+                  # else - it does not configure the ALB.
+                  #
+                  # TLS terminates at the ALB, which reaches the predictor over
+                  # plain http (backend-protocol: HTTP). The listener, the
+                  # redirect and the certificate come from the
+                  # alb.ingress.kubernetes.io/* annotations on the
+                  # InferenceService, which KServe copies onto the Ingress it
+                  # generates - see gitops/fraud-detection/inference-service.yaml.
+                  #
+                  # https, not http, because clients reach it through that
+                  # listener and ssl-redirect sends port 80 to port 443. Keep
+                  # this in step with listen-ports over there: a status.url of
+                  # http:// here would advertise an address that only redirects.
+                  urlScheme: https
 
                   disableIngressCreation: false
 
