@@ -831,6 +831,56 @@ def check_kubeflow_render() -> None:
     record(FAIL if failed else PASS, "kubeflow overlay renders correctly", "; ".join(failed))
 
 
+def check_public_ingress_is_bounded() -> None:
+    """A public ALB in this repo must declare who may reach it.
+
+    KServe Standard mode puts no authentication in front of the predictor -
+    the ALB forwards straight to it. So `scheme: internet-facing` on its own
+    publishes an unauthenticated fraud model: an unlimited oracle for mapping
+    its decision boundary, and a writable channel into the drift corpus, since
+    spec.predictor.logger records every request to the prefix the drift
+    exporter reads.
+
+    Nothing announces that. The Ingress reconciles, the endpoint answers, and
+    the only difference between a bounded endpoint and an open one is a
+    security-group rule nobody opens the console to look at. A reviewer reading
+    the diff that adds `internet-facing` sees a line that makes the demo work.
+
+    Hence enforced rather than reviewed. Public is allowed; public with no
+    stated bound is not. Any of inbound-cidrs, a WAF ACL, or ALB
+    authentication satisfies it.
+
+    Full-line comments are stripped first: this file explains the annotations
+    in prose directly above them, and an earlier version of a check in here
+    passed its own negative test three times by matching its own commentary.
+    """
+    bounds = ("inbound-cidrs", "wafv2-acl-arn", "auth-type")
+    unbounded: list[str] = []
+    for path in sorted((ROOT / "gitops").rglob("*.yaml")):
+        text = "\n".join(
+            line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
+        )
+        if "scheme: internet-facing" not in text:
+            continue
+        rel = path.relative_to(ROOT)
+        if not any(f"alb.ingress.kubernetes.io/{b}" in text for b in bounds):
+            unbounded.append(f"{rel}: internet-facing with no inbound-cidrs, WAF or auth")
+            continue
+        for match in re.finditer(
+            r"alb\.ingress\.kubernetes\.io/inbound-cidrs:\s*(.*)$", text, re.M
+        ):
+            value = match.group(1).strip().strip("'\"")
+            if not value:
+                unbounded.append(f"{rel}: inbound-cidrs is empty, which means 0.0.0.0/0")
+            elif "0.0.0.0/0" in value:
+                unbounded.append(f"{rel}: inbound-cidrs is 0.0.0.0/0")
+    record(
+        FAIL if unbounded else PASS,
+        "public ALBs declare who may reach them",
+        "; ".join(unbounded),
+    )
+
+
 CHECKS = [
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
@@ -852,6 +902,7 @@ CHECKS = [
     check_no_mutable_tags,
     check_digest_pins,
     check_kubeflow_render,
+    check_public_ingress_is_bounded,
 ]
 
 

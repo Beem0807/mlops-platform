@@ -42,6 +42,24 @@ spec:
           region: '{{index .metadata.labels "region"}}'
           servingRoleArn: '{{index .metadata.annotations "mlops-serving-role-arn"}}'
 
+          # ── Who may reach the endpoint ───────────────────────────────────
+          #
+          # Read from an annotation on the ArgoCD cluster Secret rather than
+          # committed here, for two reasons.
+          #
+          # It is an operator's address, not a property of the application -
+          # it changes when their ISP reassigns it, and a value that changes
+          # for reasons unrelated to the code does not belong in the code.
+          #
+          # And this repository is public. A committed CIDR would publish the
+          # home address of whoever deployed it next to a description of what
+          # that address is permitted to reach, which is a worse trade than
+          # one `kubectl annotate` at deploy time.
+          #
+          # Set it alongside the mlops-model label the generator already gates
+          # on - both are one command in docs/deployment.md.
+          demoInboundCidrs: '{{index .metadata.annotations "mlops-demo-inbound-cidrs"}}'
+
           # ── The one field a human edits in this file ─────────────────────
           #
           # The served model version. HALF OF A PROMOTION - it must move to the
@@ -139,8 +157,50 @@ spec:
                     # pod IPs directly, which is what a ClusterIP backend
                     # requires and what the rest of the platform uses.
                     alb.ingress.kubernetes.io/target-type: ip
-                    alb.ingress.kubernetes.io/scheme: internet-facing
                     alb.ingress.kubernetes.io/backend-protocol: HTTP
+
+                    # ── internet-facing, and why that needs the line below ───
+                    #
+                    # KServe Standard mode puts NO authentication in front of
+                    # the predictor. The ALB forwards straight to it, so
+                    # whoever can route to this listener can run unlimited
+                    # inference against a fraud model.
+                    #
+                    # That is a worse exposure than it first looks, and the
+                    # reason is not data theft - the payload is PCA components
+                    # V1-V28 plus Amount, so there is no PII to steal. It is
+                    # that an unlimited oracle lets an attacker map the
+                    # decision boundary and craft transactions that score under
+                    # it, which defeats the model rather than merely reading
+                    # it. Query budget is the binding constraint on that
+                    # attack, so bounding who may query is the control.
+                    #
+                    # Second, less obvious: spec.predictor.logger below writes
+                    # EVERY request to s3://.../observations/, and the drift
+                    # exporter computes drift from exactly that prefix. An open
+                    # endpoint therefore lets anyone write to this platform's
+                    # monitoring input - firing false FraudTransactionAmountDrift
+                    # alerts, or burying real drift under volume.
+                    #
+                    # docs/demo-tradeoffs.md records the gap between this and
+                    # how a production deployment would be reached: a private
+                    # endpoint called by an application that holds the user's
+                    # identity, which is also what SageMaker and Bedrock do -
+                    # neither has a public URL, both authorise with SigV4.
+                    #
+                    # internet-facing is kept only so the demo is reachable
+                    # without a VPN or a port-forward, and it is paired with
+                    # inbound-cidrs so "reachable" means one address.
+                    alb.ingress.kubernetes.io/scheme: internet-facing
+
+                    # The security-group rules on both listeners. Empty or
+                    # absent would mean 0.0.0.0/0, so scripts/verify.py fails
+                    # the build if internet-facing ever appears without this -
+                    # the pairing is the invariant, not either annotation.
+                    #
+                    # From the cluster Secret annotation, not from Git. See the
+                    # generator values at the top of this file.
+                    alb.ingress.kubernetes.io/inbound-cidrs: '{{ .values.demoInboundCidrs }}'
 
                     # TLS, and a redirect for anyone who types http://.
                     #

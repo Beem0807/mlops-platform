@@ -157,6 +157,99 @@ flag, and brings a dependency on an auth proxy injecting the
 
 ---
 
+## The inference endpoint is public, bounded by source IP
+
+The InferenceService's ALB is `internet-facing`. That is the one place this
+platform exposes something to the internet that has no authentication of its
+own, so it is worth being exact about what bounds it and what does not.
+
+KServe Standard mode puts nothing in front of the predictor - the ALB forwards
+straight to it. There is no token, no API key, no mTLS. Access is bounded by
+`alb.ingress.kubernetes.io/inbound-cidrs`, which the ApplicationSet reads from
+the `mlops-demo-inbound-cidrs` annotation on the ArgoCD cluster Secret, so the
+security group admits one address.
+
+That is the same principle the section above states for Kubeflow and MLflow -
+**network position rather than identity** - and the same honest limitation: it
+authenticates a route, not a caller.
+
+**What this costs you.** The bound is operational, not architectural. Nothing
+in the cluster notices if the annotation is wrong, and an ISP reassigning the
+address silently locks you out rather than letting anyone in - which is the
+right direction to fail, but means the endpoint is unreachable at the moment
+you want to demonstrate it. `scripts/verify.py` fails the build if the manifest
+pairs `internet-facing` with no bound at all; it cannot check what the cluster
+Secret actually says.
+
+**Why it matters more than an open read-only UI would.** Two reasons, and
+neither is data theft - the payload is PCA components `V1`-`V28` plus `Amount`,
+so there is nothing personal in a request.
+
+First, unlimited query access to a fraud classifier is an oracle. It lets an
+attacker binary-search the decision boundary and construct transactions that
+score under it, which defeats the model rather than merely copying it. Query
+budget is the binding constraint on that attack, which is why bounding who may
+query is the control, and why returning bare labels rather than probabilities
+(what `.predict()` already does) matters: every extra bit per response speeds
+extraction.
+
+Second, `spec.predictor.logger` writes every request to
+`s3://.../observations/`, and the drift exporter computes drift from exactly
+that prefix. An open endpoint is therefore a writable channel into this
+platform's monitoring input - enough to fire a false
+`FraudTransactionAmountDrift` or to bury a real one under volume.
+
+**Production.** A model endpoint is not user-facing. The shape is:
+
+```
+end user -> application (authenticates the user, applies policy)
+         -> predictor (private)
+```
+
+The fraud model is a dependency of a payments service, not a product. The
+service holds the session, authorises the user, calls the predictor over
+in-cluster DNS or an internal ALB, and applies the decision threshold itself.
+The predictor's threat model becomes "which workloads may call me", answered
+with `scheme: internal` or no Ingress at all, a NetworkPolicy admitting only
+the calling namespace, and mTLS from a service mesh so the caller has a
+cryptographic identity rather than an IP.
+
+AWS's own managed inference is the reference point: a SageMaker real-time
+endpoint and a Bedrock model both have **no public URL**. You invoke them
+through the AWS API with SigV4-signed requests authorised by IAM, optionally
+inside your VPC. Neither added OAuth to a public hostname; both made the
+endpoint private and reused an existing identity system. Self-managing KServe
+means rebuilding that property with a mesh or a gateway.
+
+Where an endpoint genuinely must be externally reachable - a multi-tenant ML
+API, a partner integration - the public component is a gateway, not the ALB:
+
+```
+internet -> API Gateway / Kong / Apigee  (public)
+         -> VPC Link -> internal ALB -> KServe
+```
+
+The gateway owns what the model should not: OAuth2 client-credentials JWTs for
+machine-to-machine callers (not the OIDC redirect flow, which is for browsers),
+per-tenant API keys, usage plans and quotas, request-schema validation, WAF.
+Quotas there are a **security** control and not only a cost one, for the
+extraction reason above. Two further controls are specific to ML and have no
+equivalent in ordinary API hardening: flagging callers whose requests sweep a
+feature monotonically instead of resembling the production distribution, and
+tagging payload logs by caller identity so a single tenant can be excluded from
+the drift corpus rather than silently shaping it.
+
+**Deliberately not added here: a NetworkPolicy on `mlops`.** It would be the
+right production control and the wrong addition to this repository. The VPC CNI
+NetworkPolicy controller is off - the section above explains why that makes an
+unenforced policy the most dangerous kind of gap - and with
+`target-type: ip` the ALB connects directly to pod IPs from the VPC, so a
+correct policy has to admit load-balancer traffic by CIDR. A policy that is
+both unenforced and plausibly wrong reassures a reader for nothing. Enable the
+controller first, then write it, then test the fence.
+
+---
+
 ## Payload logging is asynchronous and best-effort
 
 Production inputs reach the drift job through KServe's **own** inference

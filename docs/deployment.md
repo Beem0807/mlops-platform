@@ -229,11 +229,49 @@ SECRET=$(kubectl get secret -n argocd \
 aws s3 ls s3://nabeem-fraud-detection-artifacts/models/fraud-detection/<N>/
 aws s3 ls s3://nabeem-fraud-detection-artifacts/reference/fraud-detection/<N>/
 
+# Who may reach the public inference endpoint. REQUIRED, not optional - see
+# below. One /32 is enough; the value is a comma-separated CIDR list.
+kubectl annotate secret -n argocd "$SECRET" \
+  mlops-demo-inbound-cidrs="$(curl -s https://checkip.amazonaws.com | tr -d '\n')/32" \
+  --overwrite
+
 kubectl label secret -n argocd "$SECRET" mlops-model=available --overwrite
 
 # To gate them again:
 kubectl label secret -n argocd "$SECRET" mlops-model- --overwrite
 ```
+
+### Why the annotation is required
+
+The InferenceService's ALB is `internet-facing`, and KServe Standard mode puts
+**no authentication** in front of the predictor. The annotation becomes
+`alb.ingress.kubernetes.io/inbound-cidrs`, which is the only thing standing
+between a public hostname and an open fraud model.
+
+It is an annotation rather than a committed value because it is an operator's
+address, not a property of the application - and because this repository is
+public, so committing it would publish the deployer's home address alongside a
+description of what it is permitted to reach.
+
+The ApplicationSet renders it from the cluster Secret, so **forgetting it
+renders an empty value, and an empty `inbound-cidrs` means `0.0.0.0/0`**.
+Confirm it took effect against AWS rather than against the manifest:
+
+```bash
+ALB=$(kubectl get ingress -n mlops fraud-detection \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+SG=$(aws elbv2 describe-load-balancers \
+  --query "LoadBalancers[?DNSName=='$ALB'].SecurityGroups[]" --output text)
+aws ec2 describe-security-groups --group-ids $SG \
+  --query 'SecurityGroups[].IpPermissions[].IpRanges[].CidrIp' --output text
+```
+
+That must print your CIDR and not `0.0.0.0/0`. `scripts/verify.py` fails the
+build if the manifest ever pairs `internet-facing` with no bound, but it cannot
+see whether the annotation was set on the cluster - only this can.
+
+See [demo-tradeoffs.md](demo-tradeoffs.md) for how a production deployment
+would reach the model instead.
 
 It refuses to enable while anything is missing, because doing so reproduces
 exactly the failure the gate avoids. `--disable` gates them again.
