@@ -1,4 +1,4 @@
-# Put KFP on the workload nodes.
+# Put the KFP control plane on the core nodes.
 #
 # Without this, every KFP pod is Pending forever - not short of capacity, but
 # unschedulable, because **every node in the cluster carries a taint**:
@@ -10,15 +10,17 @@
 # them to land. The symptom is the whole namespace Pending with no events about
 # resources, which reads like a cluster problem rather than a manifest one.
 #
-# Nothing scales to fix it either: cluster-autoscaler owns the core group, and
-# adding a node there would add another tainted node. Karpenter would provision
-# for a pending pod, but only one that tolerates app=workload.
+# Why core: KFP's Deployments - API server, UI, persistence agent, scheduled-
+# workflow controller, Argo's workflow controller, MySQL, metadata services -
+# are the MLOps platform's control plane, long-running and steady, like the
+# platform's own controllers that already run there. The same split puts
+# MLflow, PostgreSQL, cert-manager and the KServe controller on core.
 #
-# app=workload rather than app=core is the deliberate half of the choice. KFP
-# is a workload, not platform infrastructure - the same reasoning that puts
-# MLflow and PostgreSQL there, and what lets Karpenter size the node pool to
-# what the MLOps platform actually needs instead of consuming the fixed core
-# group that the platform's own controllers depend on.
+# What stays on workload nodes is the compute those controllers launch: the
+# pipeline-run pods (workflowDefaults in workflow-controller-s3.yaml), the
+# ingestion Job, the drift exporter, and the KServe predictor. Their size
+# depends on the run, not on the platform, so they belong on the
+# Karpenter-sized pool rather than the fixed core group.
 #
 # Selected by `target: {kind: Deployment}` in kustomization.yaml, so this
 # applies to all thirteen without naming them - a new KFP component in a future
@@ -36,10 +38,10 @@ spec:
       # Merged, not replaced: workflow-controller already sets
       # `kubernetes.io/os: linux` and keeps it.
       nodeSelector:
-        app: workload
+        app: core
 
       tolerations:
         - key: app
           operator: Equal
-          value: workload
+          value: core
           effect: NoSchedule

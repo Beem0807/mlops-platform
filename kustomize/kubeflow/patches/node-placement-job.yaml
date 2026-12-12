@@ -15,10 +15,10 @@ spec:
   template:
     spec:
       nodeSelector:
-        app: workload
+        app: core
 
       tolerations:
         - key: app
           operator: Equal
-          value: workload
+          value: core
           effect: NoSchedule

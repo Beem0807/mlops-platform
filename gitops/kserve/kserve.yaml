@@ -115,15 +115,17 @@ spec:
                     # InferenceService through the ALB.
                     className: alb
 
-                # Controller on workload nodes, like every other MLOps
-                # component - not the platform's core nodes.
+                # Controller on the core nodes, beside the platform's own
+                # operators: it reconciles InferenceServices, it does not serve
+                # predictions. The predictor pods it creates are the workload,
+                # and they stay on workload nodes (fraud-detection/).
                 nodeSelector:
-                  app: workload
+                  app: core
 
                 tolerations:
                   - key: app
                     operator: Equal
-                    value: workload
+                    value: core
                     effect: NoSchedule
       destination:
         server: '{{.server}}'

@@ -92,13 +92,23 @@ spec:
 
             replicaCount: 1
 
+            # ── Placement: core nodes ───────────────────────────────────────
+            # cert-manager is an operator - it extends the cluster with CRDs
+            # and webhooks rather than doing MLOps work - so it runs beside the
+            # platform's own operators (Crossplane, KEDA, Karpenter, External
+            # Secrets) on the core group. The MLOps *services* (KFP, MLflow,
+            # PostgreSQL, the InferenceService) stay on workload nodes; see
+            # kustomize/kubeflow/patches/node-placement.yaml for that half.
+            #
+            # Applies to all four components below: the controller here, the
+            # webhook, the cainjector, and the startupapicheck hook Job.
             nodeSelector:
-              app: workload
+              app: core
 
             tolerations:
               - key: app
                 operator: Equal
-                value: workload
+                value: core
                 effect: NoSchedule
 
             resources:
@@ -112,11 +122,11 @@ spec:
             webhook:
               replicaCount: 1
               nodeSelector:
-                app: workload
+                app: core
               tolerations:
                 - key: app
                   operator: Equal
-                  value: workload
+                  value: core
                   effect: NoSchedule
               resources:
                 requests:
@@ -135,11 +145,11 @@ spec:
               enabled: true
               replicaCount: 1
               nodeSelector:
-                app: workload
+                app: core
               tolerations:
                 - key: app
                   operator: Equal
-                  value: workload
+                  value: core
                   effect: NoSchedule
               resources:
                 requests:
@@ -153,17 +163,17 @@ spec:
             # startupapicheck is a Job, not a Deployment, so it is absent from
             # the three blocks above and inherits nothing from them. It runs as
             # a Helm post-install hook and blocks the sync until it succeeds -
-            # and with no toleration it cannot schedule on either node pool, so
+            # and with no toleration it cannot schedule on any node, so
             # the whole cert-manager Application hangs on a Pending Job rather
             # than reporting a failure. KServe then never gets its webhook
             # caBundle, which looks like a KServe problem two waves later.
             startupapicheck:
               nodeSelector:
-                app: workload
+                app: core
               tolerations:
                 - key: app
                   operator: Equal
-                  value: workload
+                  value: core
                   effect: NoSchedule
 
             # No Prometheus scraping. cert-manager here is internal plumbing for

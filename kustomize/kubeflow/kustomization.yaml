@@ -65,12 +65,15 @@ patches:
   # s3:// artifacts.
   - path: patches/remove-static-credentials.yaml
 
-  # ── Every KFP Deployment onto the workload nodes ────────────────────────────
+  # ── Every KFP Deployment onto the core nodes ────────────────────────────────
   # Both node pools are tainted - app=core on the core group, app=workload on
   # the Karpenter pool - and upstream KFP sets no tolerations, so without this
-  # every pod in the namespace is Pending and nothing scales to fix it. The
-  # target selector applies it to all thirteen Deployments by kind, so a new
-  # component in a future KFP version is covered rather than left Pending.
+  # every pod in the namespace is Pending and nothing scales to fix it. KFP's
+  # Deployments are control plane, so they join the platform's controllers on
+  # core; the pipeline-run pods they launch stay on workload nodes (see
+  # workflow-controller-s3.yaml). The target selector applies it to all
+  # thirteen Deployments by kind, so a new component in a future KFP version is
+  # covered rather than left Pending.
   - path: patches/node-placement.yaml
     target:
       kind: Deployment

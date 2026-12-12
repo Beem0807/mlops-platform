@@ -152,13 +152,16 @@ spec:
                         app.kubernetes.io/name: postgres
                         app.kubernetes.io/part-of: mlops-platform
                     spec:
-                      # Workload nodes, not the platform's core nodes.
+                      # Core nodes, with the MLflow server it backs. Its
+                      # EBS volume is zonal, so after a move the pod lands on
+                      # a core node in the volume's AZ - the core group spans
+                      # both of the platform's AZs.
                       nodeSelector:
-                        app: workload
+                        app: core
                       tolerations:
                         - key: app
                           operator: Equal
-                          value: workload
+                          value: core
                           effect: NoSchedule
                       # uid/gid 70 is the `postgres` user in the *alpine*
                       # image specifically - its Dockerfile does

@@ -169,13 +169,16 @@ spec:
               enabled: false
 
             # ── Placement and limits ────────────────────────────────────────
+            # Core nodes: the tracking server and registry are long-running
+            # MLOps control plane, like KFP and PostgreSQL. Runs that log to it
+            # execute on workload nodes.
             nodeSelector:
-              app: workload
+              app: core
 
             tolerations:
               - key: app
                 operator: Equal
-                value: workload
+                value: core
                 effect: NoSchedule
 
             resources:
