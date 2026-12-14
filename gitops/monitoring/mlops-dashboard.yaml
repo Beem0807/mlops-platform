@@ -20,6 +20,10 @@ spec:
   template:
     metadata:
       name: 'mlops-dashboard-{{.nameNormalized}}'
+      # Disabling mlops deletes what this deployed (see FINALIZER in
+      # scripts/verify.py for what is kept, and why).
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
       labels:
         app.kubernetes.io/part-of: mlops-platform
         app.kubernetes.io/managed-by: argocd

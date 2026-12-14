@@ -133,6 +133,74 @@ def check_applicationset_destinations() -> None:
     record(FAIL if bad else PASS, "ApplicationSets declare a destination", "; ".join(bad))
 
 
+# What disabling mlops (`kubectl delete` of the platform's root Application,
+# which carries the resources finalizer) deletes, and what it keeps.
+#
+# FINALIZER: workloads that hold no data. Their ApplicationSets' templates
+# carry ArgoCD's resources finalizer, so their resources go with them.
+#
+# KEPT: no finalizer, so their resources stay when the Application goes.
+#   - data that can't be rebuilt: the S3 buckets (training data, artifacts;
+#     no forceDestroy) and PostgreSQL with its volume (MLflow run history),
+#     and the other Crossplane resources alongside them;
+#   - operators and their CRDs: a cascade has no order between Applications,
+#     and KServe must still be running to process the InferenceService's own
+#     finalizer - delete it at the same time and the InferenceService hangs;
+#   - the namespaces.
+# Account-level cleanup of what is kept is terraform/scripts/cleanup.sh in the
+# platform repository.
+FINALIZER = {
+    "mlops-drift-exporter",
+    "mlops-fraud-detection-isvc",
+    "mlops-ingestion-scaledjob",
+    "mlops-ingestion-identity",
+    "mlops-mlflow",
+    "mlops-dashboard",
+    "mlops-alerts",
+}
+KEPT = {
+    "crossplane-claims-s3",
+    "crossplane-claims-ecr",
+    "crossplane-claims-sqs",
+    "crossplane-claims-events",
+    "mlops-postgres",
+    "mlops-cert-manager",
+    "mlops-kserve-crds",
+    "mlops-kserve",
+    "mlops-kserve-serving-runtimes",
+    "mlops-kubeflow-cluster-scoped",
+    "mlops-kubeflow-pipelines",
+    "mlops-namespaces",
+}
+RESOURCES_FINALIZER = "resources-finalizer.argocd.argoproj.io"
+
+
+def check_deletion_finalizers() -> None:
+    """Every ApplicationSet is listed in FINALIZER or KEPT, and its template
+    agrees with the list.
+
+    A new ApplicationSet in neither list fails, so the choice is made
+    deliberately: without the finalizer, disabling mlops leaves its resources
+    running with nothing managing them; with it on a data-holding one, the data
+    goes with it.
+    """
+    bad = []
+    for path in sorted((ROOT / "gitops").rglob("*.yaml")):
+        doc = yaml_load(path)
+        if not isinstance(doc, dict) or doc.get("kind") != "ApplicationSet":
+            continue
+        appset = doc["metadata"]["name"]
+        has = RESOURCES_FINALIZER in (doc["spec"]["template"]["metadata"].get("finalizers") or [])
+        where = path.relative_to(ROOT)
+        if appset in FINALIZER and not has:
+            bad.append(f"{where}: {appset} should carry the resources finalizer")
+        elif appset in KEPT and has:
+            bad.append(f"{where}: {appset} is KEPT and must not carry the resources finalizer")
+        elif appset not in FINALIZER | KEPT:
+            bad.append(f"{where}: {appset} is in neither FINALIZER nor KEPT")
+    record(FAIL if bad else PASS, "deletion finalizers match FINALIZER / KEPT", "; ".join(bad))
+
+
 def check_template_values() -> None:
     """Every {{ .values.X }} must be defined, and nothing defined unused.
 
@@ -1320,6 +1388,7 @@ def check_scratch_paths_are_writable() -> None:
 
 
 CHECKS = [
+    check_deletion_finalizers,
     check_pipeline_compiles,
     check_compile_refuses_without_commit,
     check_workflows_parse,
