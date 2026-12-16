@@ -456,16 +456,20 @@ export TF_VAR_mlops_github_app_installation_id=...
 export TF_VAR_mlops_github_app_private_key="$(cat app.private-key.pem)"
 ```
 
-`bootstrap.sh` reports which of the two Apps is configured and which is empty.
-Both Secrets Manager entries are created either way, so an EKS-only cluster
-applies cleanly. The ingestion worker mints a short-lived installation token
+`bootstrap.sh` reports which of the two Apps is configured. Each Secrets
+Manager entry exists only when its App's three values are set, and the
+platform's scripts label the ArgoCD cluster Secret `mlops-github-app=enabled`
+when the ingestion App is. The ingestion ExternalSecret and ScaledJob
+(`gitops/keda/`) select on that label: without the App, ingestion is not
+deployed, since its job ends in a commit it couldn't push. The ingestion worker mints a short-lived installation token
 per Job rather than reading a stored token — see
 [`src/ingestion/github_auth.py`](applications/fraud-detection/src/ingestion/github_auth.py)
 for why a cached one is unsafe.
 
 If you would rather skip the App, a fine-grained PAT with `Contents: write`
 scoped to this repository works: the worker honours `GITHUB_TOKEN` and logs a
-warning when it uses one.
+warning when it uses one. No manifest supplies it, so this means adding it to
+the ScaledJob and removing its `mlops-github-app` gate and App secret volume.
 
 ### 4. Seed the dataset
 

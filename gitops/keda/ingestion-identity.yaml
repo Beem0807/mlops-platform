@@ -18,9 +18,17 @@ spec:
   goTemplateOptions: ["missingkey=error"]
   generators:
     - clusters:
+        # Gated on the platform's mlops-github-app=enabled label. The
+        # mlops-ingestion-github-app Secrets Manager entry exists only when
+        # the ingestion App's credentials were supplied
+        # (terraform/mlops-secrets.tf in eks-gitops-platform), and the
+        # platform's bootstrap.sh / upgrade.sh write the label from the same
+        # condition. Without the App the worker cannot push its commit, so
+        # neither the ExternalSecret nor the ScaledJob is deployed.
         selector:
           matchLabels:
             argocd.argoproj.io/secret-type: cluster
+            mlops-github-app: enabled
   template:
     metadata:
       name: 'mlops-ingestion-identity-{{.nameNormalized}}'
